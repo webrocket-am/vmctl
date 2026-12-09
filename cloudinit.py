@@ -97,17 +97,11 @@ def cloud_init_data(vm: dict, settings: dict, *, origins: dict | None = None,
     network_settings = settings.get("network") or {}
     if not isinstance(network_settings, dict):
         raise NetBoxError("cloud_init.network must be an object")
-    ethernets = {}
-    defaults = set()
-    explicit = {family for options in network_settings.values() if isinstance(options, dict)
-                for family in (4, 6) if options.get(f"gateway{family}")}
-    for index, interface in enumerate(vm.get("interfaces", [])):
+    selected = []
+    for interface in vm.get("interfaces", []):
         name = interface["name"]
         options = network_settings.get(name, network_settings.get(interface["bridge"], {}))
         options_key = name if name in network_settings else interface["bridge"]
-        sources = {}
-        if report is not None:
-            report.setdefault("network_sources", {})[name] = sources
         if not isinstance(options, dict):
             raise NetBoxError(f"cloud_init.network.{name} must be an object")
         addresses = [ipaddress.ip_interface(value) for value in interface.get("addresses", [])]
@@ -115,6 +109,19 @@ def cloud_init_data(vm: dict, settings: dict, *, origins: dict | None = None,
             raise NetBoxError(f"NetBox interface {name!r} needs static IP addresses before cloud-init creation")
         if not interface.get("mac_address"):
             raise NetBoxError(f"NetBox interface {name!r} needs a primary MAC address")
+        selected.append((interface, options_key, options, addresses))
+    ethernets = {}
+    defaults = set()
+    # Only applicable gateways can reserve a default route. Entries for other
+    # bridges/NICs (or an IP family absent on a NIC) must not block discovery.
+    explicit = {family for _, _, options, addresses in selected
+                for family in {address.version for address in addresses}
+                if options.get(f"gateway{family}")}
+    for index, (interface, options_key, options, addresses) in enumerate(selected):
+        name = interface["name"]
+        sources = {}
+        if report is not None:
+            report.setdefault("network_sources", {})[name] = sources
         entry = {"match": {"macaddress": interface["mac_address"].lower()},
                  "dhcp4": False, "dhcp6": False, "accept-ra": False,
                  "addresses": [str(value) for value in addresses]}

@@ -11,6 +11,10 @@
 #    check должен показать наличие virt-install, xorriso, ip и ISO-builder.
 #    В config.toml должны быть настроены libvirt, storage.directory, network.bridge
 #    и подключение к NetBox. Каталог дисков и сетевой мост должны существовать.
+#    В NetBox вручную заведите этот мост на Device хоста: Type=Bridge.
+#    Создайте тег vmctl-managed для Device Interfaces и L2VPN, выдайте новые
+#    права по README. Для связи с пулами: VLAN Group со Scope=этот Cluster,
+#    VLAN сегмента, у моста Mode=Access/Untagged VLAN, у IPv4/IPv6 Prefix — тот же VLAN.
 #    Образ должен уже лежать по пути image ниже. Вариант amd64v3 требует CPU
 #    с поддержкой x86-64-v3; ВМ создаётся с UEFI без Secure Boot
 #    и CPU host-passthrough, как и cloud-ВМ Debian/Arch.
@@ -26,7 +30,10 @@
 # 3. Проверьте план и создайте запись ВМ с начальным диском и NIC в NetBox:
 #      vmctl --dry-run prepare local/guest.toml
 #      vmctl prepare local/guest.toml
+#      vmctl network example-ubuntu
 #    Локальные диски и домен libvirt на этом шаге ещё не создаются.
+#    prepare создаёт гостевой eth0/MAC, Device TAP и EPL с двумя терминациями.
+#    network показывает связь и префиксы; конкретные IP назначает администратор.
 #
 # 4. В NetBox подготовьте параметры первого запуска:
 #    - Назначьте статические IPv4/IPv6 с префиксами всем VM Interfaces этой ВМ.
@@ -38,13 +45,16 @@
 #      будет заменён именем Contact; ключи всех трёх уровней объединяются.
 #    - При необходимости задайте шлюзы, DNS и дополнительные ключи в Context
 #      по примеру в конце этого файла. Нужен хотя бы один ключ root.
-#    - Проверьте мост и имя TAP в существующем vmctl.interfaces, при желании
-#      настройте vmctl.display. Сохраняйте остальные поля Context от prepare.
+#    - Проверьте цепочку eth0 -> EPL -> Device TAP -> Bridge через vmctl network.
+#      В v5 TAP/мост хранятся объектами NetBox, не в vmctl.interfaces.
+#      При желании настройте vmctl.display; сохраняйте прочие поля от prepare.
 #    API-пользователю нужны view tenancy.contactassignment на назначения всех
 #    трёх уровней и view tenancy.contact на соответствующие Contacts.
 #    Роль и sshpublickey приходят вложенными; отдельные view contactrole,
 #    extras.customfield и extras.configcontext для этого не требуются.
 #    Constraints и проверка токеном: README.md, «NetBox: данные и права».
+#    Для сети v5 также нужны dcim.interface, vpn.l2vpn/l2vpntermination,
+#    view extras.tag, ipam.vlan/ipam.vlangroup/ipam.prefix и чтение IP своих TAP (README).
 #
 # 5. Проверьте план и создайте выключенную ВМ на хосте:
 #      vmctl --dry-run create example-ubuntu
@@ -145,7 +155,8 @@ image = "/var/lib/libvirt/images-ro/ubuntu-26.04-server-cloudimg-amd64v3.img"
 #
 # Добавьте cloud_init внутрь уже существующего объекта vmctl в Local Context
 # Data ВМ. Не заменяйте весь Context: сохраните version, source, image,
-# storage_directory, interfaces, display и остальные поля от prepare.
+# storage_directory, display и остальные поля от prepare. Схема v5 не содержит
+# vmctl.interfaces: соединение выбирается через терминации EPL и TAP.bridge.
 # Адреса ниже иллюстративные: замените их значениями своего сегмента.
 #
 # {

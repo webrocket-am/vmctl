@@ -72,6 +72,29 @@ def context_names(config: dict, record: dict, host: dict) -> dict:
     return {"available": True, "matched": matched, "unresolved": unresolved}
 
 
+def print_network_topology(name: str, interfaces: list[dict], host: str = "host") -> None:
+    connected = [item for item in interfaces if item.get("l2vpn")]
+    if not connected:
+        return
+    print("  Топология NetBox и адресные пулы:")
+    for item in connected:
+        print(f"    {name}/{item['name']} -> EPL {item['l2vpn']['name']} -> "
+              f"{host}/{item['host_dev']} -> {item['bridge']}")
+        vlan = item.get("vlan")
+        if vlan:
+            vlan = vlan if isinstance(vlan, dict) else {"id": vlan}
+            group = vlan.get("group") or {}
+            print(f"      VLAN: {vlan.get('vid', '?')} {vlan.get('name', '')} (ID {vlan['id']})"
+                  + (f"; group {group.get('name', group.get('id'))}" if group else ""))
+        for pool in item.get("prefixes", []):
+            vrf = pool.get("vrf") or {}
+            vrf_name = vrf.get("name", f"#{vrf.get('id')}") if vrf else "global"
+            print(f"      IPv{pool['family']} prefix: {pool['prefix']} — VRF {vrf_name}, {pool['status']}")
+        if not item.get("prefixes"):
+            print("      Prefixes: не назначены VLAN или не видны токену" if vlan else
+                  "      Prefixes: задайте VLAN моста и свяжите с ним IPv4/IPv6-префиксы в IPAM")
+
+
 def print_creation_summary(vm: dict, dry_run: bool) -> None:
     print(f"\n{'План создания' if dry_run else 'Параметры создания'} ВМ: {vm['name']}")
     print(f"  UUID: {vm.get('uuid') or 'будет назначен libvirt'}")
@@ -109,6 +132,8 @@ def print_creation_summary(vm: dict, dry_run: bool) -> None:
             for item in names["unresolved"]:
                 print(f"    {item['target']}: {item['name']} — назначение не подтверждено, недостаточно данных о селекторах")
     data = vm.get("cloud_init_data") or {}
+    host = (report.get("device") or {}).get("name") or str((report.get("device") or {}).get("id") or "host")
+    print_network_topology(vm["name"], vm.get("interfaces", []), host)
     network = json.loads(data["network-config"]) if data.get("network-config") else {}
     for index, interface in enumerate(vm.get("interfaces") or [{"name": vm.get("interface_name") or "inet",
                                                                "bridge": vm["bridge"], "mac_address": vm.get("mac_address")}]):

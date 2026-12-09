@@ -250,28 +250,19 @@ def verify_local_vm(vm: dict, config: dict, live: bool = False) -> None:
     wanted_interfaces = vm_interfaces(vm, vm["bridge"])
     actual_paths = {item.get("file") or item.get("dev") for item in disks}
     disk_match = len(disks) == len(wanted_disks) and actual_paths == {item["path"] for item in wanted_disks}
-    if len(actual_interfaces) != len(wanted_interfaces):
-        interface_match = False
-    elif len(wanted_interfaces) == 1:
-        local = actual_interfaces[0]
-        wanted = wanted_interfaces[0]
-        interface_match = (local.find("source") is not None
-                           and local.find("source").get("bridge") == wanted["bridge"]
-                           and local.find("target") is not None
-                           and local.find("target").get("dev") == target_interface_name(vm["name"], wanted)
-                           and (not wanted.get("mac_address") or
-                                local.find("mac") is not None and local.find("mac").get("address", "").lower() == wanted["mac_address"].lower()))
-    else:
-        actual_by_alias = {node.find("alias").get("name"): node for node in actual_interfaces if node.find("alias") is not None}
-        interface_match = len(actual_by_alias) == len(wanted_interfaces)
-        for wanted in wanted_interfaces:
-            local = actual_by_alias.get(wanted.get("alias") or interface_alias(wanted["name"]))
-            if local is None or local.find("source") is None or local.find("mac") is None or \
-                    local.find("source").get("bridge") != wanted["bridge"] or \
-                    local.find("target") is None or \
-                    local.find("target").get("dev") != target_interface_name(vm["name"], wanted) or \
-                    local.find("mac").get("address", "").lower() != wanted["mac_address"].lower():
-                interface_match = False
+    interface_match = len(actual_interfaces) == len(wanted_interfaces)
+    used_interfaces = set()
+    for wanted in wanted_interfaces:
+        matches = [index for index, local in enumerate(actual_interfaces) if index not in used_interfaces
+                   and local.find("source") is not None and local.find("target") is not None
+                   and local.find("source").get("bridge") == wanted["bridge"]
+                   and local.find("target").get("dev") == target_interface_name(vm["name"], wanted)
+                   and (not wanted.get("mac_address") or local.find("mac") is not None
+                        and local.find("mac").get("address", "").lower() == wanted["mac_address"].lower())]
+        if len(matches) != 1:
+            interface_match = False
+        else:
+            used_interfaces.add(matches[0])
     graphics = root.find("./devices/graphics")
     display = vm.get("display")
     display_matches = True
@@ -440,6 +431,9 @@ def redefine_vm(vm: dict, config: dict, project_dir: Path, dry_run: bool, purge:
         if key not in wanted and mac is not None:
             key = next((alias_name for alias_name, item in wanted.items()
                         if item["mac_address"].lower() == mac.get("address", "").lower() and alias_name not in used), None)
+        if key not in wanted and node.find("target") is not None:
+            key = next((alias_name for alias_name, item in wanted.items()
+                        if target_interface_name(name, item) == node.find("target").get("dev") and alias_name not in used), None)
         if key not in wanted and len(current_interfaces) == len(desired_interfaces) == 1:
             key = next(iter(wanted))
         if key not in wanted:

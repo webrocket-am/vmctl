@@ -118,6 +118,71 @@ class CloudInitTests(unittest.TestCase):
             with self.assertRaisesRegex(netbox.NetBoxError, "ambiguous"):
                 cloudinit.bridge_gateway("br0", [cloudinit.ipaddress.ip_interface("192.0.2.10/24")], 4)
 
+    def test_unrelated_bridge_gateway_does_not_suppress_autodetection(self):
+        self.vm["interfaces"][0]["addresses"] = ["192.0.2.10/24"]
+        settings = {**self.settings, "network": {"other-bridge": {"gateway4": "198.51.100.1"}}}
+        with patch("cloudinit.bridge_gateway", return_value="192.0.2.1") as gateway:
+            data = cloudinit.cloud_init_data(self.vm, settings)
+        nic = json.loads(data["network-config"])["ethernets"]["nic0"]
+        self.assertEqual(nic["routes"], [{"to": "0.0.0.0/0", "via": "192.0.2.1"}])
+        gateway.assert_called_once()
+
+    def test_gateway_on_ipv6_only_nic_does_not_block_ipv4_autodetection(self):
+        self.vm["interfaces"][0]["addresses"] = ["192.0.2.10/24"]
+        self.vm["interfaces"].append({"name": "eth1", "bridge": "br1",
+                                      "mac_address": "52:54:00:00:00:02",
+                                      "addresses": ["2001:db8:1::10/64"]})
+        settings = {**self.settings, "network": {"eth1": {"gateway4": "198.51.100.1", "gateway6": None}}}
+        with patch("cloudinit.bridge_gateway", return_value="192.0.2.1") as gateway:
+            data = cloudinit.cloud_init_data(self.vm, settings)
+        nics = json.loads(data["network-config"])["ethernets"]
+        self.assertEqual(nics["nic0"]["routes"], [{"to": "0.0.0.0/0", "via": "192.0.2.1"}])
+        self.assertNotIn("routes", nics["nic1"])
+        gateway.assert_called_once()
+
+    def test_bridge_gateway_matches_a_host_tap_named_interface(self):
+        self.vm["interfaces"][0].update(name="vm-cicd--bb3c26", bridge="br1", addresses=["192.0.2.10/24"])
+        settings = {**self.settings, "network": {"br1": {"gateway4": "192.0.2.1"}}}
+        with patch("cloudinit.bridge_gateway") as gateway:
+            data = cloudinit.cloud_init_data(self.vm, settings)
+        self.assertEqual(json.loads(data["network-config"])["ethernets"]["nic0"]["routes"], [
+            {"to": "0.0.0.0/0", "via": "192.0.2.1"}])
+        gateway.assert_not_called()
+
+    def test_explicit_gateway_on_later_nic_prevents_a_second_default(self):
+        self.vm["interfaces"][0]["addresses"] = ["192.0.2.10/24"]
+        self.vm["interfaces"].append({"name": "eth1", "bridge": "br1",
+                                      "mac_address": "52:54:00:00:00:02",
+                                      "addresses": ["198.51.100.10/24"]})
+        settings = {**self.settings, "network": {"eth1": {"gateway4": "198.51.100.1"}}}
+        with patch("cloudinit.bridge_gateway") as gateway:
+            data = cloudinit.cloud_init_data(self.vm, settings)
+        nics = json.loads(data["network-config"])["ethernets"]
+        self.assertNotIn("routes", nics["nic0"])
+        self.assertEqual(nics["nic1"]["routes"], [{"to": "0.0.0.0/0", "via": "198.51.100.1"}])
+        gateway.assert_not_called()
+
+    def test_explicit_null_gateway_on_selected_nic_disables_discovery(self):
+        self.vm["interfaces"][0]["addresses"] = ["192.0.2.10/24"]
+        settings = {**self.settings, "network": {"eth0": {"gateway4": None},
+                                               "br0": {"gateway4": "192.0.2.1"}}}
+        with patch("cloudinit.bridge_gateway") as gateway:
+            data = cloudinit.cloud_init_data(self.vm, settings)
+        self.assertNotIn("routes", json.loads(data["network-config"])["ethernets"]["nic0"])
+        gateway.assert_not_called()
+
+    def test_two_applicable_explicit_defaults_are_still_rejected(self):
+        self.vm["interfaces"][0]["addresses"] = ["192.0.2.10/24"]
+        self.vm["interfaces"].append({"name": "eth1", "bridge": "br1",
+                                      "mac_address": "52:54:00:00:00:02",
+                                      "addresses": ["198.51.100.10/24"]})
+        settings = {**self.settings, "network": {"br0": {"gateway4": "192.0.2.1"},
+                                               "br1": {"gateway4": "198.51.100.1"}}}
+        with patch("cloudinit.bridge_gateway") as gateway:
+            with self.assertRaisesRegex(netbox.NetBoxError, "multiple IPv4 default gateways"):
+                cloudinit.cloud_init_data(self.vm, settings)
+        gateway.assert_not_called()
+
     def test_missing_key_or_ip_fails(self):
         with self.assertRaisesRegex(netbox.NetBoxError, "SSH public key"):
             cloudinit.cloud_init_data(self.vm, {})
@@ -245,7 +310,9 @@ class CloudInitTests(unittest.TestCase):
                 nic = {"id": 10, "name": "eth0", "primary_mac_address": {"mac_address": "52:54:00:00:00:01"}}
                 with patch("netbox.vm_interfaces", return_value=[nic]), \
                         patch("netbox.vm_disks", return_value=[{"name": vm["name"], "size": 20480}]), \
-                        patch("netbox.interface_ips", return_value=[{"id": 20, "address": "192.0.2.10/24"}]):
+                        patch("netbox.interface_ips", return_value=[{"id": 20, "address": "192.0.2.10/24"}]), \
+                        patch("netbox_network.resolve_interface", return_value={"name": "eth0",
+                            "host_dev": "vm-guest-123456", "bridge": config["network"]["bridge"]}):
                     spec = netbox.local_spec_from_netbox(record, config)
                 self.assertEqual(spec["image"], vm["image"])
                 self.assertEqual(spec["hardware"], vm["hardware"])

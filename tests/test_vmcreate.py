@@ -250,10 +250,9 @@ class NetBoxTests(unittest.TestCase):
             "name": "test-vm", "serial": serial, "cluster": 7, "device": 12, "status": "planned", "start_on_boot": "off",
             "vcpus": 2, "memory": 2048, "disk": 20480, "description": "",
             "local_context_data": {"vmctl": {
-                "version": 4, "source": "iso", "iso": "/images/installer.iso",
+                "version": 5, "source": "iso", "iso": "/images/installer.iso",
                 "image": None, "user_data": None,
-                "storage_directory": "/images", "interfaces": {
-                    "eth0": {"host_dev": host_interface_name("test-vm", "eth0"), "bridge": "br1"}},
+                "storage_directory": "/images",
                 "mounted_media": [{"name": "media-sda", "target": "sda"}],
                 "display": {"type": "vnc", "listen": "127.0.0.1", "port": "auto"},
             }},
@@ -317,6 +316,33 @@ class NetBoxTests(unittest.TestCase):
         xml = ET.fromstring(domain_xml(spec, Path("/images/test-vm.qcow2"), "br1"))
         self.assertEqual(xml.find("./devices/interface/target").get("dev"), tap)
         self.assertEqual(xml.find("./devices/interface/source").get("bridge"), "br1")
+
+    def test_interface_layout_error_lists_missing_and_stale_names(self):
+        record = {"id": 42, "name": "test-vm", "vcpus": 2, "memory": 2048, "disk": 20480,
+                  "local_context_data": {"vmctl": {"version": 4, "source": "cloud_image",
+                      "interfaces": {"eth0": {"host_dev": "vm-old-123456", "bridge": "br1"}}}}}
+        for interfaces, missing, stale in (([{"name": "ens3"}, {"name": "backup"}], "backup, ens3", "eth0"),
+                                           ([], "(none)", "eth0")):
+            with self.subTest(interfaces=interfaces), patch("netbox.vm_interfaces", return_value=interfaces), \
+                    patch("netbox.vm_disks", return_value=[{"name": "test-vm", "size": 20480}]), \
+                    patch("netbox.interface_ips") as ips, patch("netbox._request") as request:
+                with self.assertRaises(netbox.NetBoxError) as error:
+                    netbox.local_spec_from_netbox(record, {"storage": {"directory": "/images"}})
+            self.assertIn(f"missing in Context: {missing}", str(error.exception))
+            self.assertIn(f"stale Context entries: {stale}", str(error.exception))
+            self.assertIn("Context entries: eth0", str(error.exception))
+            ips.assert_not_called()
+            request.assert_not_called()
+
+    def test_interface_layout_creation_hint_does_not_require_a_local_guest(self):
+        hint = vmctl.error_hint(netbox.NetBoxError(
+            "vmctl.interfaces must describe every VM Interface exactly once"), "create", "cicd-doka")
+        self.assertIn("local_context_data.vmctl.interfaces", hint)
+        self.assertIn("host_dev", hint)
+        self.assertIn("bridge", hint)
+        self.assertIn("vmctl --dry-run create cicd-doka", hint)
+        self.assertNotIn("vmctl check", hint)
+        self.assertNotIn("adopt", hint)
 
     def test_prepare_creates_guest_named_interface_for_context_v4(self):
         record = {"id": 42, "name": "test-vm", "disk": 20480,
@@ -438,6 +464,8 @@ class OperationOrderTests(unittest.TestCase):
             patch("vmctl.inspect_vm", return_value=vm),
             patch("vmctl.import_vm", return_value={"id": 5}) as imported,
             patch("vmctl.reconcile_adopted_vm") as reconciled,
+            patch("vmctl.network_preflight"),
+            patch("vmctl.migrate_interfaces"),
             patch("vmctl.subprocess.run") as local_change,
             contextlib.redirect_stdout(io.StringIO()),
         ):
@@ -457,6 +485,9 @@ class OperationOrderTests(unittest.TestCase):
             patch("vmctl.find_vm", return_value=None),
             patch("vmctl.inspect_vm", return_value=vm) as inspect,
             patch("vmctl.import_vm", return_value={"id": 5}) as imported,
+            patch("vmctl.get_vm", return_value={"id": 5}),
+            patch("vmctl.network_preflight"),
+            patch("vmctl.migrate_interfaces"),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(vmctl.adopt(config, False, "chosen"), 0)
@@ -478,6 +509,9 @@ class OperationOrderTests(unittest.TestCase):
             patch("vmctl.find_vm", return_value=None),
             patch("vmctl.inspect_vm", side_effect=inspect),
             patch("vmctl.import_vm", return_value={"id": 5}) as imported,
+            patch("vmctl.get_vm", return_value={"id": 5}),
+            patch("vmctl.network_preflight"),
+            patch("vmctl.migrate_interfaces"),
             contextlib.redirect_stdout(io.StringIO()) as output,
             contextlib.redirect_stderr(io.StringIO()) as errors,
         ):

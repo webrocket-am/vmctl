@@ -23,9 +23,12 @@ from netbox import (
 )
 from inventory import inspect_definition, inspect_display, inspect_vm, local_names
 from cloudinit import cloud_init_from_netbox
+from creation_report import print_network_topology
 from vmcreate import (NAME_RE, cloud_dependency_hint, cloud_dependency_status, create_vm, host_interface_name, interface_alias, pending_purge_file, purge_pending,
                       redefine_vm, validate_spec, verify_local_vm)
 from vmdelete import delete_local_vm, purge_local_disks
+from netbox_network import (delete_link as delete_network_link, ensure_link as ensure_network_link, object_id,
+                            migrate_interfaces, preflight as network_preflight, prefix_pools, show_network)
 
 
 DEFAULT_CONFIG = Path(__file__).with_name("config.toml")
@@ -46,6 +49,20 @@ def error_hint(error: Exception, command: str, name: str | None = None) -> str:
         return f"Для новой ВМ выполните vmctl --dry-run create {target}, затем vmctl create {target}."
     if command == "create" and "does not exist in netbox" in detail:
         return "Сначала выполните vmctl prepare ФАЙЛ.toml, настройте запись в NetBox и повторите create ИМЯ."
+    if "epl networking" in detail:
+        hint = ("Проверьте цепочку VM Interface → EPL с двумя терминациями → Virtual TAP своего Device → Bridge. "
+                "Мост и тег vmctl-managed создаёт администратор; нужны права на Interfaces/L2VPN/Terminations/VLAN/VLANGroup/Prefix. ")
+        if command in ("create", "network"):
+            return hint + f"Дополните связь в NetBox или через nic add; затем vmctl --dry-run create {target}."
+        if command in ("prepare", "nic"):
+            return hint + "Исправьте указанные записи/права и повторите команду; Linux-мост должен быть настроен заранее."
+        return hint + f"Для переноса сети существующей ВМ: vmctl --dry-run adopt {target} --interfaces-only --rename-interfaces."
+    if "vmctl.interfaces" in detail:
+        retry = "create" if command == "create" else "sync"
+        return ("В NetBox сверьте имена VM Interfaces с ключами local_context_data.vmctl.interfaces. "
+                "Для каждого NIC нужна запись с host_dev (уникальное имя TAP до 15 символов) и bridge. "
+                "Если интерфейсы ещё не созданы, добавьте их в NetBox с Primary MAC и IP. "
+                f"Затем повторите vmctl --dry-run {retry} {target}.")
     if "root_password" in detail:
         return "Задайте строковое поле vmctl.cloud_init.root_password в Context; пустая строка означает пустой пароль консоли."
     if ("cloud image dependencies missing" in detail or "is required for cloud images" in detail
@@ -67,6 +84,9 @@ def error_hint(error: Exception, command: str, name: str | None = None) -> str:
         return (f"Сравните virsh domuuid {target} с полем Serial ВМ в NetBox; "
                 "исправляйте Serial только после проверки, что это та же ВМ.")
     if "primary mac" in detail or "netbox mac" in detail or "assigned mac" in detail:
+        if command == "create":
+            return ("В NetBox назначьте Primary MAC гостевому VM Interface, не хостовому TAP. "
+                    f"Затем повторите vmctl --dry-run create {target}; локальная ВМ для этой проверки не нужна.")
         return (f"Проверьте Primary MAC и назначенные MAC-объекты VM Interface в NetBox; "
                 f"сверьте адрес гостя с virsh dumpxml --inactive {target}.")
     if "http 401" in detail or "http 403" in detail:
@@ -259,6 +279,8 @@ def build_parser() -> argparse.ArgumentParser:
     add("audit", "Сверить все локальные ВМ с NetBox; вывести расхождения, ничего не меняя. Нужен API-ключ.",
         "vmctl audit")
     add("list", "Показать таблицу ВМ: состояние, CPU, RAM и диск в десятичных GB, host-интерфейсы, IP, URL дисплея и UUID.", "vmctl list")
+    add("network", "Показать цепочки VM NIC → EPL → TAP → мост → VLAN и IPv4/IPv6-префиксы в NetBox; работает до create и назначения IP.",
+        "vmctl network guest").add_argument("vm", metavar="ИМЯ", help="Имя ВМ в NetBox на этом хосте")
     cat_cmd = add("cat", "Вывести полный постоянный XML ВМ; --live показывает конфигурацию работающей ВМ.",
                   "vmctl cat guest", details="Постоянный XML действует при следующем запуске. Вывод может содержать пароль дисплея.")
     cat_cmd.add_argument("vm", metavar="ИМЯ", help="Имя локальной ВМ")
@@ -266,7 +288,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     prepare = add("prepare", "Создать новую ВМ и начальные компоненты только в NetBox. Нужен API-ключ; локальное развёртывание выполняется отдельно через create.",
                   "vmctl prepare local/guest.toml",
-                  details="После prepare назначьте IP, Contacts и настройки Context в NetBox. Затем выполните vmctl create ИМЯ.")
+                  details="Для v5 заранее нужны Owner Device, общий интерфейс Type=Bridge и тег vmctl-managed. prepare создаст NIC/MAC, TAP и EPL с двумя концами и покажет префиксы VLAN моста. vmctl network ИМЯ покажет связи до назначения IP. Затем задайте IP/Contacts/Context и выполните create ИМЯ.")
     prepare.add_argument("spec", type=Path, metavar="ФАЙЛ", help="TOML-файл с первоначальными параметрами ВМ")
     create = add("create", "Создать новую ВМ локально из ISO или cloud image, оставив выключенной. В режиме NetBox принимает имя подготовленной ВМ; без NetBox — TOML-файл. prepare не выполняет.",
                  "vmctl create guest",
@@ -282,7 +304,9 @@ def build_parser() -> argparse.ArgumentParser:
                     "vmctl --dry-run adopt guest")
     adopt_cmd.add_argument("vm", nargs="?", metavar="ИМЯ", help="Одна локальная ВМ; без имени все ВМ хоста")
     adopt_cmd.add_argument("--interfaces-only", action="store_true",
-                           help="Перенести в Context только имя TAP и мост для каждого VM Interface; остальные поля сохранить")
+                           help="Перенести сетевые подключения в TAP/EPL NetBox, сохранив остальные поля ВМ")
+    adopt_cmd.add_argument("--rename-interfaces", action="store_true",
+                           help="При миграции назвать VM Interfaces eth0, eth1… без изменения их ID/MAC/IP")
 
     disk = add("disk", "Добавить или удалить диск выключенной ВМ. При наличии ключа сначала меняет NetBox.",
                "vmctl disk add guest data --size-gb 20")
@@ -304,7 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
     nic = add("nic", "Добавить или удалить интерфейс выключенной ВМ. IP-адреса назначают вручную в NetBox IPAM.",
               "vmctl nic add guest backup --bridge br1")
     nic_actions = nic.add_subparsers(dest="action", required=True, title="Действия", metavar="{add,remove}")
-    nic_add = add("add", "Добавить гостевой интерфейс и primary MAC к выключенной ВМ; TAP и мост записать в Context.",
+    nic_add = add("add", "Добавить гостевой NIC/MAC и в схеме v5 его TAP, EPL и две терминации; ВМ должна быть выключена.",
                   "vmctl nic add guest backup --bridge br1", nic_actions)
     nic_add.add_argument("vm", metavar="ВМ", help="Имя выключенной ВМ")
     nic_add.add_argument("name", metavar="ИНТЕРФЕЙС", help="Имя гостевого VM Interface в NetBox")
@@ -351,6 +375,7 @@ def build_parser() -> argparse.ArgumentParser:
             ("cat", "Полный XML одной ВМ; --live: работающая"),
             ("check", "Проверить хост или показать подробности ВМ"),
             ("audit", "Сверить ВМ с NetBox"),
+            ("network", "NetBox: связи NIC/TAP/мост и адресные префиксы"),
         ]),
         ("Виртуальные машины", [
             ("prepare", "Создать новую запись ВМ только в NetBox"),
@@ -566,7 +591,9 @@ def component_command(config: dict, args: argparse.Namespace) -> int:
         items = vm_disks(config, record["id"]) if kind == "disk" else vm_interfaces(config, record["id"])
         found = next((item for item in items if item["name"] == component_name), None)
         context = (record.get("local_context_data") or {}).get("vmctl") or {}
-        if kind == "nic" and found is None and context.get("version") != 4:
+        if context.get("network_migration"):
+            raise NetBoxError("EPL networking: migration is pending; finish adopt --interfaces-only before changing components")
+        if kind == "nic" and found is None and context.get("version") not in (4, 5):
             component_name = host_interface_name(name, component_name)
             found = next((item for item in items if item["name"] == component_name), None)
         if kind == "disk" and action == "add" and not found:
@@ -585,6 +612,17 @@ def component_command(config: dict, args: argparse.Namespace) -> int:
             raise ValueError("cannot remove the boot or last disk; delete the VM instead")
         if kind == "nic" and action == "remove" and interface_ips(config, found["id"]):
             raise NetBoxError("unassign IP addresses in NetBox IPAM before removing this interface")
+        network_checked = None
+        if kind == "nic" and context.get("version") == 5:
+            if action == "add":
+                network_checked = network_preflight(config, record, [bridge or config["network"]["bridge"]])
+                if found:
+                    ensure_network_link(config, record, found, bridge or config["network"]["bridge"],
+                                        dry_run=True, update=bool(bridge), checked=network_checked)
+                else:
+                    print(f"PLAN VM Interface {component_name} <-> EPL <-> Virtual TAP -> {bridge or config['network']['bridge']}")
+            else:
+                delete_network_link(config, record, found, True)
         if args.dry_run:
             print(f"WOULD {action.upper()} NetBox {kind} {component_name} on {name}")
             if exists:
@@ -610,7 +648,10 @@ def component_command(config: dict, args: argparse.Namespace) -> int:
                         payload["description"] = host_interface_description(entry["host_dev"], entry["bridge"])
                     found = add_component(config, "nic", payload)
                 ensure_primary_mac(config, found, mac)
-                if context.get("version") == 4:
+                if context.get("version") == 5:
+                    ensure_network_link(config, record, found, bridge or config["network"]["bridge"],
+                                        update=bool(bridge), checked=network_checked)
+                elif context.get("version") == 4:
                     context_data = record.get("local_context_data") or {}
                     context = dict(context)
                     layout = dict(context.get("interfaces") or {})
@@ -633,6 +674,8 @@ def component_command(config: dict, args: argparse.Namespace) -> int:
             if kind == "disk":
                 remove_component(config, "disk", found["id"])
             else:
+                if context.get("version") == 5:
+                    delete_network_link(config, record, found, False)
                 macs = interface_macs(config, found["id"])
                 if not macs and found.get("primary_mac_address"):
                     macs = [found["primary_mac_address"]]
@@ -713,12 +756,21 @@ def delete_vm(config: dict, args: argparse.Namespace) -> int:
     require_netbox(config)
     device_id, cluster_id = find_device(config)
     record = get_vm(config, name, cluster_id, device_id)
-    for interface in vm_interfaces(config, record["id"]):
+    interfaces = vm_interfaces(config, record["id"])
+    for interface in interfaces:
         if interface_ips(config, interface["id"]):
             raise NetBoxError("unassign VM interface IP addresses in NetBox IPAM before deleting the NetBox VM")
+    context = (record.get("local_context_data") or {}).get("vmctl") or {}
+    epl_cleanup = context.get("version") == 5 or bool(context.get("network_migration"))
+    if epl_cleanup:
+        for interface in interfaces:
+            delete_network_link(config, record, interface, True)
     if args.dry_run:
         print(f"WOULD DELETE NetBox VM {name} and its inventory components")
         return 0
+    if epl_cleanup:
+        for interface in interfaces:
+            delete_network_link(config, record, interface, False)
     _request(config, "DELETE", f"virtualization/virtual-machines/{record['id']}/")
     print(f"Deleted NetBox VM {name}")
     return 0
@@ -769,15 +821,17 @@ def audit(config: dict) -> int:
             if status in ("active", "offline"):
                 expected["status"] = status
             context = (vm.get("local_context_data") or {}).get("vmctl") or {}
-            supported_context = context.get("version") in (1, 2, 3, 4) and context.get("source") in ("iso", "cloud_image", "existing")
+            supported_context = context.get("version") in (1, 2, 3, 4, 5) and context.get("source") in ("iso", "cloud_image", "existing")
             pending_restart = False
             if not supported_context:
                 print(f"INVALID {name}: NetBox VM has no supported vmctl context")
                 problems += 1
             else:
-                if context["version"] in (2, 3, 4):
+                if context["version"] in (2, 3, 4, 5):
                     try:
                         spec = local_spec_from_netbox(vm, config)
+                        print_network_topology(name, spec["interfaces"],
+                                               config.get("netbox", {}).get("device", "host"))
                         expected.update({field: spec[field] for field in ("description", "display")})
                         expected["disk_mb"] = sum(item["size_mb"] for item in spec["disks"])
                         if local["status"] == "active":
@@ -809,8 +863,11 @@ def audit(config: dict) -> int:
                         if not pending_restart and wanted_media != observed_media:
                             print(f"DIFF {name} mounted media: NetBox and local CD-ROM sources differ")
                             problems += 1
-                        wanted_nics = {(item["bridge"], item["mac_address"].lower()) for item in spec["interfaces"]}
-                        actual_nics = {(item["bridge"], (item["mac_address"] or "").lower())
+                        wanted_nics = {(item["bridge"], item["mac_address"].lower(),
+                                        item.get("host_dev") if context["version"] == 5 else None)
+                                       for item in spec["interfaces"]}
+                        actual_nics = {(item["bridge"], (item["mac_address"] or "").lower(),
+                                        item.get("host_dev") if context["version"] == 5 else None)
                                        for item in local["interfaces"]}
                         if not pending_restart and (wanted_nics != actual_nics or len(spec["interfaces"]) != len(local["interfaces"])):
                             print(f"DIFF {name} interfaces: NetBox and local interfaces differ")
@@ -846,7 +903,8 @@ def audit(config: dict) -> int:
     return 1 if problems else 0
 
 
-def adopt(config: dict, dry_run: bool, name: str | None = None, interfaces_only: bool = False) -> int:
+def adopt(config: dict, dry_run: bool, name: str | None = None, interfaces_only: bool = False,
+          rename_interfaces: bool = False) -> int:
     require_netbox(config)
     device_id, cluster_id = find_device(config)
     records = list_vms(config, device_id)
@@ -866,22 +924,51 @@ def adopt(config: dict, dry_run: bool, name: str | None = None, interfaces_only:
                 duplicate = find_vm(config, vm_name, cluster_id)
                 if duplicate:
                     raise NetBoxError(f"VM {vm_name!r} already exists in this cluster on another host")
-            vm = inspect_vm(config, vm_name)
+            if interfaces_only:
+                definition = inspect_definition(config, vm_name)
+                if any(not item.get("bridge") or not item.get("mac_address") for item in definition["interfaces"]):
+                    raise NetBoxError("EPL networking: interface-only migration needs bridge-backed NICs with MAC in persistent XML")
+                vm = {"name": vm_name, "uuid": definition["uuid"], "interfaces": definition["interfaces"]}
+            else:
+                vm = inspect_vm(config, vm_name)
+            checked_network = network_preflight(config, {"device": {"id": device_id}},
+                                                [item["bridge"] for item in vm.get("interfaces", [])])
             if interfaces_only:
                 if not existing:
                     raise NetBoxError(f"VM {vm_name!r} is missing in NetBox; full adopt is needed first")
                 record = get_vm(config, vm_name, cluster_id, device_id)
-                normalize_vm_interface_names(config, record, vm, dry_run)
+                saved_uuid = vm_serial_uuid(record)
+                if saved_uuid and saved_uuid != vm.get("uuid"):
+                    raise NetBoxError("NetBox Serial differs from local UUID during EPL migration")
+                migrate_interfaces(config, record, vm.get("interfaces", []), dry_run, rename_interfaces)
             elif existing:
                 record = get_vm(config, vm_name, cluster_id, device_id)
                 reconcile_adopted_vm(config, record, vm, dry_run)
+                if not dry_run:
+                    record = get_vm(config, vm_name, cluster_id, device_id)
+                if dry_run:
+                    current_nics = vm_interfaces(config, record["id"])
+                    guest_macs = {(item.get("primary_mac_address") or {}).get("mac_address", "").lower()
+                                  for item in current_nics}
+                    local_macs = {item["mac_address"].lower() for item in vm.get("interfaces", [])}
+                if dry_run and (guest_macs != local_macs or len(current_nics) != len(vm.get("interfaces", []))):
+                    print("WOULD MIGRATE EPL networking after the planned VM Interface/MAC reconciliation")
+                    for item in vm.get("interfaces", []):
+                        print(f"  LOCAL MAC {item['mac_address']} <-> TAP {item.get('host_dev')} -> {item['bridge']}")
+                else:
+                    migrate_interfaces(config, record, vm.get("interfaces", []), dry_run, rename_interfaces)
             elif dry_run:
                 validate_import_vm(vm)
                 print(f"WOULD IMPORT {vm_name}: {vm['vcpus']} vCPU, {vm['memory_mb']} MiB, "
                       f"{len(vm['disks'])} disk(s), {len(vm['interfaces'])} interface(s), "
                       f"{len(vm.get('mounted_media', []))} ISO/media")
+                for index, interface in enumerate(vm.get("interfaces", [])):
+                    print(f"WOULD CREATE NetBox eth{index} <-> EPL <-> TAP -> {interface['bridge']}")
             else:
-                record = import_vm(config, vm, cluster_id, device_id)
+                record = import_vm(config, vm, cluster_id, device_id,
+                                   site_id=object_id(checked_network["host"].get("site")))
+                record = get_vm(config, vm_name, cluster_id, device_id)
+                migrate_interfaces(config, record, vm.get("interfaces", []), False, rename_interfaces)
                 print(f"IMPORTED {vm_name} as NetBox VM {record['id']}")
         except VM_OPERATION_ERRORS as error:
             failures += 1
@@ -1179,6 +1266,10 @@ def check_vm(config: dict, name: str) -> int:
     if netbox_diffs:
         print("Расхождение NetBox: " + ", ".join(netbox_diffs))
     _check_table(rows)
+    if desired:
+        device = (record or {}).get("device") or {}
+        print_network_topology(name, desired.get("interfaces", []),
+                               device.get("name") or str(config.get("netbox", {}).get("device", "host")))
     print("Пути:")
     xml_directory = config["host"].get("domain_xml_directory")
     if xml_directory is None and config["host"]["libvirt_uri"] == "qemu:///system":
@@ -1270,26 +1361,42 @@ def prepare_command(config: dict, args: argparse.Namespace) -> int:
     require_netbox(config)
     with args.spec.open("rb") as file:
         request_vm = resolve_creation_spec(tomllib.load(file), config)
-    if args.dry_run:
-        print(f"NetBox: create planned VM {request_vm['name']} on device {config['netbox']['device']}")
-        guest_name = request_vm.get("interface_name", "eth0")
-        print(f"NetBox: create virtual disk, guest interface {guest_name} and primary MAC")
-        print(f"NetBox context: host TAP {host_interface_name(request_vm['name'], guest_name)} "
-              f"on {config['network']['bridge']}")
-        if request_vm["source"] == "iso":
-            print(f"NetBox: create Virtual Disk media-sda for ISO {request_vm['iso']}")
-        return 0
     device_id, cluster_id = find_device(config)
-    if find_vm(config, request_vm["name"], cluster_id):
-        record = get_vm(config, request_vm["name"], cluster_id, device_id)
+    existing = find_vm(config, request_vm["name"], cluster_id)
+    record = get_vm(config, request_vm["name"], cluster_id, device_id) if existing else None
+    if record:
         context = (record.get("local_context_data") or {}).get("vmctl") or {}
-        if (context.get("version") not in (2, 3, 4) or context.get("source") != request_vm["source"]
+        if context.get("network_migration"):
+            raise NetBoxError("EPL networking: migration is pending; repeat adopt --interfaces-only")
+        if (context.get("version") not in (2, 3, 4, 5) or context.get("source") != request_vm["source"]
                 or context.get("delete_requested")):
             raise NetBoxError("existing NetBox VM does not match this preparation request")
         if desired_vm_status(record) != "planned":
             raise NetBoxError("NetBox VM is already deployed; prepare only creates new planned records")
-    else:
-        reserve_vm(config, request_vm, cluster_id, device_id)
+    if not record or context.get("version") == 5:
+        checked = network_preflight(config, {"device": {"id": device_id}}, [config["network"]["bridge"]])
+        bridge = checked["bridges"][config["network"]["bridge"]]
+        vlan = bridge.get("untagged_vlan") or {}
+        print(f"NetBox network: VM Interface <-> EPL <-> {checked['host']['name']}/TAP -> {bridge['name']}")
+        if vlan:
+            print(f"  Address segment VLAN: {vlan.get('vid', '?')} {vlan.get('name', '')}")
+            pools = prefix_pools(config, bridge)
+            for pool in pools:
+                print(f"  IPv{pool['family']} prefix: {pool['prefix']} ({pool['status']})")
+            if not pools:
+                print("  No visible prefixes assigned to this VLAN; link prefixes in NetBox IPAM")
+        else:
+            print("  Address pools: set the bridge's untagged VLAN and link IPv4/IPv6 prefixes to it in NetBox IPAM")
+    if args.dry_run:
+        print(f"NetBox: create planned VM {request_vm['name']} on device {config['netbox']['device']}")
+        guest_name = request_vm.get("interface_name", "eth0")
+        print(f"NetBox: create virtual disk, guest interface {guest_name} and primary MAC")
+        if request_vm["source"] == "iso":
+            print(f"NetBox: create Virtual Disk media-sda for ISO {request_vm['iso']}")
+        return 0
+    if record is None:
+        reserve_vm(config, request_vm, cluster_id, device_id,
+                   site_id=object_id(checked["host"].get("site")))
         record = get_vm(config, request_vm["name"], cluster_id, device_id)
     create_vm_components(config, record, request_vm.get("interface_name", "eth0"),
                          request_vm.get("mac_address"), request_vm["disk_gb"] * 1024)
@@ -1351,6 +1458,8 @@ def sync_command(config: dict, args: argparse.Namespace) -> int:
     context = (record.get("local_context_data") or {}).get("vmctl") or {}
     if context.get("delete_requested"):
         raise NetBoxError(f"legacy VM deletion is pending; finish vmctl delete netbox {args.vm}")
+    if context.get("network_migration"):
+        raise NetBoxError("EPL networking: network migration is pending; repeat adopt --interfaces-only")
     if args.vm not in local_names(config):
         if context.get("source") == "existing":
             raise NetBoxError("adopted VM is missing locally; restore it before sync")
@@ -1373,7 +1482,7 @@ def sync_command(config: dict, args: argparse.Namespace) -> int:
     try:
         verify_local_vm(vm, config)
     except ValueError:
-        if context.get("version") not in (2, 3, 4):
+        if context.get("version") not in (2, 3, 4, 5):
             raise
         if not args.dry_run:
             patch_vm(config, record["id"], {
@@ -1507,7 +1616,8 @@ def main() -> int:
                 return check_vm(config, args.vm) if args.vm else check_host(config)
             if args.command == "audit":
                 return audit(config)
-            result = adopt(config, args.dry_run, args.vm, args.interfaces_only)
+            result = adopt(config, args.dry_run, args.vm, args.interfaces_only,
+                           getattr(args, "rename_interfaces", False))
             if result == 0 and not args.dry_run:
                 refresh_guest_links(config)
             return result
@@ -1522,6 +1632,17 @@ def main() -> int:
         except (ValueError, OSError, subprocess.CalledProcessError) as error:
             print(f"list failed: {error}", file=sys.stderr)
             print_error_hint(error, "list")
+            return 1
+
+    if args.command == "network":
+        try:
+            require_netbox(config)
+            device_id, cluster_id = find_device(config)
+            show_network(config, get_vm(config, args.vm, cluster_id, device_id))
+            return 0
+        except (NetBoxError, ValueError, OSError) as error:
+            print(f"network {args.vm} failed: {error}", file=sys.stderr)
+            print_error_hint(error, "network", args.vm)
             return 1
 
     if args.command == "cat":

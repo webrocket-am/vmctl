@@ -12,6 +12,10 @@
 #    Рабочий каталог дисков и мост должны существовать. Arch — гостевая ОС,
 #    переустанавливать хост не требуется. Используются q35, virtio,
 #    CPU host-passthrough и UEFI без Secure Boot для загрузчика Arch.
+#    В NetBox вручную создайте мост на Device (Type=Bridge) и тег vmctl-managed
+#    для Device Interfaces/L2VPN. Для пулов: VLAN Group Scope=этот Cluster,
+#    VLAN сегмента, мост Mode=Access/Untagged VLAN; IPv4/IPv6 Prefixes — с этим VLAN.
+#    Права Interfaces/L2VPN/Terminations/VLAN/Prefix/Tag описаны в README.
 #
 # 2. Скачайте официальный cloudimg из проекта Arch Linux arch-boxes:
 #      install -d /var/lib/libvirt/images-ro
@@ -31,11 +35,15 @@
 # 4. Создайте начальную запись ВМ, диск и интерфейс в NetBox:
 #      vmctl --dry-run prepare local/arch.toml
 #      vmctl prepare local/arch.toml
+#      vmctl network example-arch
 #    Домен libvirt и локальные диски на этом шаге ещё не создаются.
+#    В NetBox создаются eth0/MAC, Device TAP и EPL с двумя терминациями.
+#    network покажет префиксы, из которых администратор выбирает адреса в IPAM.
 #
 # 5. В NetBox назначьте статические IPv4/IPv6 с префиксами всем VM Interfaces.
 #    При необходимости выберите Primary IP ВМ; адрес всё равно должен быть
-#    назначен интерфейсу. Проверьте мост/TAP в vmctl.interfaces.
+#    назначен интерфейсу. Проверьте цепочку eth0 -> EPL -> TAP -> Bridge.
+#    В v5 vmctl.interfaces не требуется; связь задают штатные объекты NetBox.
 #    Назначьте Contacts с ролью (slug) coreroot на ВМ, Device хоста и/или
 #    кластер. В custom field sshpublickey укажите публичные ключи, по одному
 #    на строку. Комментарий будет заменён именем Contact. Можно добавить ключи
@@ -133,7 +141,8 @@ image = "/var/lib/libvirt/images-ro/Arch-Linux-x86_64-cloudimg.qcow2"
 
 # NETBOX CONTEXT: JSON-фрагмент, а не поля данного TOML.
 # Добавьте cloud_init в существующий vmctl в Local Context Data ВМ.
-# Сохраните остальные поля от prepare: version, source, image, interfaces и др.
+# Сохраните остальные поля от prepare: version, source, image и др.
+# В v5 TAP и bridge выбираются через EPL/Device Interfaces, не из Context.
 # Замените демонстрационные адреса и ключ значениями своего сегмента:
 # {
 #   "vmctl": {

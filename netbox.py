@@ -253,7 +253,10 @@ def create_vm_components(config: dict, record: dict, interface_name: str | None 
             })
         elif int(media["size"]) != size or media.get("description") != iso:
             raise NetBoxError(f"VM {record['name']}: ISO Virtual Disk differs from the preparation request")
-    if context.get("version") == 4:
+    if context.get("version") == 5:
+        guest_name = interface_name or "eth0"
+        description = "Local KVM guest interface (EPL)"
+    elif context.get("version") == 4:
         layout = context.get("interfaces")
         if not isinstance(layout, dict) or len(layout) != 1:
             raise NetBoxError("prepared VM must describe exactly one initial interface in vmctl.interfaces")
@@ -276,6 +279,9 @@ def create_vm_components(config: dict, record: dict, interface_name: str | None 
         if interface is None:
             raise NetBoxError(f"NetBox interface {guest_name!r} is missing for {record['name']}")
     ensure_primary_mac(config, interface, mac)
+    if context.get("version") == 5:
+        from netbox_network import ensure_link
+        ensure_link(config, record, interface, config["network"]["bridge"])
 
 
 def normalize_vm_interface_names(config: dict, record: dict, vm: dict, dry_run: bool) -> bool:
@@ -438,7 +444,7 @@ def named_media(vm: dict) -> list[dict]:
     return result
 
 
-def import_vm(config: dict, vm: dict, cluster_id: int, device_id: int) -> dict:
+def import_vm(config: dict, vm: dict, cluster_id: int, device_id: int, site_id: int | None = None) -> dict:
     """Document a pre-existing local VM without changing libvirt."""
     validate_import_vm(vm)
     local_disks = vm.get("disks") or [{"path": path, "size_gb": vm["disk_mb"] // 1024}
@@ -471,6 +477,8 @@ def import_vm(config: dict, vm: dict, cluster_id: int, device_id: int) -> dict:
         }},
         "changelog_message": "Imported existing libvirt VM with vmctl",
     }
+    if site_id is not None:
+        payload["site"] = site_id
     record = _request(config, "POST", "virtualization/virtual-machines/", payload)
     for item in named_disks:
         add_component(config, "disk", {"virtual_machine": record["id"],
@@ -622,7 +630,7 @@ def reconcile_adopted_vm(config: dict, record: dict, vm: dict, dry_run: bool) ->
         layout[name] = {"host_dev": host_dev, "bridge": item["bridge"]}
     if len({entry["host_dev"] for entry in layout.values()}) != len(layout):
         raise NetBoxError(f"VM {vm['name']}: duplicate host TAP names")
-    new_context = {**context, "version": 4, "source": "existing",
+    new_context = {**context, "version": 5 if context.get("version") == 5 else 4, "source": "existing",
                    "interfaces": layout,
                    "mounted_media": [{"name": name, "target": item["target"]}
                                      for item, _, name in disk_plan[len(local_disks):]],
@@ -632,6 +640,8 @@ def reconcile_adopted_vm(config: dict, record: dict, vm: dict, dry_run: bool) ->
     new_context.pop("interface_name", None)
     new_context.pop("disk_paths_by_name", None)
     new_context.pop("disk_paths", None)
+    if context.get("version") == 5:
+        new_context.pop("interfaces", None)
     changes = {"vcpus": vm["vcpus"], "memory": vm["memory_mb"],
                "description": vm.get("description", ""),
                "start_on_boot": "on" if vm["autostart"] else "off",
@@ -707,13 +717,16 @@ def reconcile_adopted_vm(config: dict, record: dict, vm: dict, dry_run: bool) ->
         else:
             ensure_primary_mac(config, match, local["mac_address"])
     for item in stale_nics:
+        if context.get("version") == 5:
+            from netbox_network import delete_link
+            delete_link(config, record, item, False)
         for mac in interface_macs(config, item["id"]):
             remove_component(config, "mac", mac["id"])
         remove_component(config, "nic", item["id"])
     return True
 
 
-def reserve_vm(config: dict, vm: dict, cluster_id: int, device_id: int) -> dict:
+def reserve_vm(config: dict, vm: dict, cluster_id: int, device_id: int, site_id: int | None = None) -> dict:
     existing = find_vm(config, vm["name"], cluster_id)
     if existing:
         raise NetBoxError(f"VM {vm['name']!r} already exists in NetBox")
@@ -739,16 +752,12 @@ def reserve_vm(config: dict, vm: dict, cluster_id: int, device_id: int) -> dict:
         "description": vm.get("description", ""),
         "local_context_data": {
             "vmctl": {
-                "version": 4,
+                "version": 5,
                 "source": vm["source"],
                 "iso": vm.get("iso"),
                 "image": vm.get("image"),
                 "user_data": vm.get("user_data"),
                 "storage_directory": storage_directory,
-                "interfaces": {guest_name: {
-                    "host_dev": host_interface_name(vm["name"], guest_name),
-                    "bridge": bridge,
-                }},
                 "mounted_media": [{"name": "media-sda", "target": "sda"}] if vm["source"] == "iso" else [],
                 "display": {"type": "vnc", "listen": "127.0.0.1", "port": "auto"},
             }
@@ -756,6 +765,8 @@ def reserve_vm(config: dict, vm: dict, cluster_id: int, device_id: int) -> dict:
     }
     if vm.get("hardware"):
         payload["local_context_data"]["vmctl"]["hardware"] = vm["hardware"]
+    if site_id is not None:
+        payload["site"] = site_id
     result = _request(config, "POST", "virtualization/virtual-machines/", payload)
     print(f"Planned in NetBox: {vm['name']} (ID {result['id']})")
     return result
@@ -779,8 +790,10 @@ def patch_vm(config: dict, vm_id: int, changes: dict) -> dict:
 def local_spec_from_netbox(record: dict, config: dict | None = None) -> dict:
     context_data = record.get("local_context_data") or {}
     context = context_data.get("vmctl") if isinstance(context_data, dict) else None
-    if not isinstance(context, dict) or context.get("version") not in (1, 2, 3, 4):
+    if not isinstance(context, dict) or context.get("version") not in (1, 2, 3, 4, 5):
         raise NetBoxError("NetBox VM has no supported vmctl context; run vmctl adopt to import the local VM")
+    if context.get("network_migration"):
+        raise NetBoxError("EPL networking: network migration is pending; repeat adopt --interfaces-only")
     try:
         memory = int(record["memory"])
         vcpus_value = Decimal(str(record["vcpus"]))
@@ -806,7 +819,7 @@ def local_spec_from_netbox(record: dict, config: dict | None = None) -> dict:
     }
     if context.get("hardware"):
         result["hardware"] = context["hardware"]
-    if context["version"] in (2, 3, 4):
+    if context["version"] in (2, 3, 4, 5):
         if config is None:
             raise NetBoxError("NetBox VM inventory needs a NetBox connection")
         interfaces = vm_interfaces(config, record["id"])
@@ -865,14 +878,24 @@ def local_spec_from_netbox(record: dict, config: dict | None = None) -> dict:
         if context.get("source") in ("iso", "cloud_image") and name not in {item["name"] for item in wanted_disks}:
             raise NetBoxError("boot disk named after the VM is missing from NetBox")
         wanted_disks.sort(key=lambda item: (item["name"] != name, item["name"]))
-        bridges = context.get("interface_bridges") or {}
+        bridges = (context.get("interface_bridges") or {}) if context["version"] != 5 else {}
         if not isinstance(bridges, dict):
             raise NetBoxError("vmctl interface_bridges must be a mapping")
         layout = context.get("interfaces") if context["version"] == 4 else None
         if context["version"] == 4 and not isinstance(layout, dict):
             raise NetBoxError("vmctl.interfaces must be a mapping")
-        if layout is not None and set(layout) != {item["name"] for item in interfaces}:
-            raise NetBoxError("vmctl.interfaces must describe every VM Interface exactly once")
+        if layout is not None:
+            guest_names = {item["name"] for item in interfaces}
+            if set(layout) != guest_names:
+                def names(values):
+                    return ", ".join(sorted(values)) or "(none)"
+
+                raise NetBoxError(
+                    "vmctl.interfaces must describe every VM Interface exactly once; "
+                    f"NetBox interfaces: {names(guest_names)}; Context entries: {names(layout)}; "
+                    f"missing in Context: {names(guest_names - set(layout))}; "
+                    f"stale Context entries: {names(set(layout) - guest_names)}"
+                )
         wanted_interfaces = []
         ip_ids = set()
         for item in interfaces:
@@ -883,7 +906,12 @@ def local_spec_from_netbox(record: dict, config: dict | None = None) -> dict:
             if not isinstance(primary_mac, dict) or not primary_mac.get("mac_address"):
                 raise NetBoxError(f"NetBox interface {interface_name!r} needs a primary MAC address")
             host_dev = None
-            if layout is not None:
+            connection = {}
+            if context["version"] == 5:
+                from netbox_network import resolve_interface
+                connection = resolve_interface(config, record, item)
+                bridge, host_dev = connection["bridge"], connection["host_dev"]
+            elif layout is not None:
                 entry = layout[interface_name]
                 if not isinstance(entry, dict):
                     raise NetBoxError(f"vmctl.interfaces.{interface_name} must be an object")
@@ -895,7 +923,7 @@ def local_spec_from_netbox(record: dict, config: dict | None = None) -> dict:
                 bridge = bridges.get(interface_name, context.get("bridge") or config.get("network", {}).get("bridge"))
             if not isinstance(bridge, str) or not bridge or Path(bridge).name != bridge:
                 raise NetBoxError(f"invalid bridge for interface {interface_name!r}")
-            wanted = {"name": interface_name, "mac_address": primary_mac["mac_address"], "bridge": bridge}
+            wanted = {**connection, "name": interface_name, "mac_address": primary_mac["mac_address"], "bridge": bridge}
             if host_dev:
                 wanted["host_dev"] = host_dev
             addresses = interface_ips(config, item["id"])
@@ -905,8 +933,9 @@ def local_spec_from_netbox(record: dict, config: dict | None = None) -> dict:
             ip_ids.update(item["id"] for item in addresses)
         if len({item["name"] for item in wanted_interfaces}) != len(wanted_interfaces):
             raise NetBoxError("duplicate NetBox interface name")
-        if layout is not None and len({item["host_dev"] for item in wanted_interfaces}) != len(wanted_interfaces):
-            raise NetBoxError("duplicate host TAP names in vmctl.interfaces")
+        if (layout is not None or context["version"] == 5) and len({item["host_dev"] for item in wanted_interfaces}) != len(wanted_interfaces):
+            raise NetBoxError("EPL networking: multiple VM Interfaces reference the same TAP" if context["version"] == 5
+                              else "duplicate host TAP names in vmctl.interfaces")
         wanted_interfaces.sort(key=lambda item: item["name"])
         for family in (4, 6):
             primary_ip = record.get(f"primary_ip{family}")

@@ -3,6 +3,9 @@
 # Без NetBox: vmctl create local/guest.toml -> vmctl start example-ubuntu.
 # prepare создаёт только запись NetBox; create — локальную выключенную ВМ.
 # sync применяет изменения к существующей локальной ВМ, но не создаёт новую.
+# Перед prepare: Bridge-интерфейс вручную на Device NetBox, тег vmctl-managed
+# и права v5 из README. prepare создаст eth0/MAC -> EPL -> TAP -> Bridge.
+# vmctl network example-ubuntu покажет связь и IPv4/IPv6-префиксы VLAN моста.
 # Удаление: delete local example-ubuntu отложит рабочие диски в *.<date>.purge;
 # delete netbox example-ubuntu отдельно удалит запись NetBox (сначала снимите IP).
 # vmctl --dry-run purge покажет ВСЕ отложенные диски хранилища; vmctl purge удалит их.

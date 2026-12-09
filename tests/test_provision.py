@@ -42,6 +42,8 @@ class ProvisionBoundariesTests(unittest.TestCase):
                         patch("vmctl.get_vm", return_value=self.record), \
                         patch("vmctl.reserve_vm") as reserve, \
                         patch("vmctl.create_vm_components") as components, \
+                        patch("vmctl.network_preflight", return_value={"host": {"id": 2, "name": "host"},
+                            "tag": 50, "bridges": {"br0": {"id": 20, "name": "br0", "type": "bridge"}}}), \
                         patch("vmctl.local_names") as local, \
                         patch("vmctl.create_vm") as create, \
                         patch("vmctl.cloud_init_from_netbox") as cloud, \
