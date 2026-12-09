@@ -369,7 +369,8 @@ vmctl check не проверяет Contacts. Для новой подготов
 .BR "vmctl --dry-run create ИМЯ" .
 Сверьте видимые назначения coreroot на всех трёх уровнях с администратором:
 ограниченные списки могут возвращать HTTP 200 с неполным набором объектов.
-Полная таблица прав — в /opt/vmctl/INSTALL.md, раздел «Права API».
+Группа и права создаются через API скриптом netbox_permissions.py;
+инструкция — в /opt/vmctl/INSTALL.md, раздел «Права API».
 Пример отдельной проверки API без вывода ключей — в
 /opt/vmctl/DEVELOPMENT.md, раздел «Проверка API под токеном хоста».
 .PP
@@ -378,7 +379,7 @@ Virtual TAP), vpn.l2vpn и vpn.l2vpntermination. EPL получает Owner хо
 терминации читаются через Owner EPL или собственные конечные интерфейсы.
 Нужны view на тег vmctl-managed, VLAN/его группу и связанные Prefixes, а также
 на IP собственных хостовых TAP для проверки удаления. Права создавать мосты,
-VLAN, Prefixes и IP токену vmctl не требуются. Точные Constraints — в INSTALL.md.
+VLAN, Prefixes и IP токену vmctl не требуются. Точные Constraints — в DEVELOPMENT.md.
 .SH КОДЫ ВЫХОДА
 .TP
 .B 0

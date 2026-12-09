@@ -22,6 +22,7 @@ KVM предоставляет аппаратную виртуализацию, 
 | [vmctl.py](vmctl.py) | Аргументы CLI, конфигурация, маршрутизация команд, порядок NetBox/local, проверки и групповые операции |
 | [netbox.py](netbox.py) | HTTP/JSON API, поиск объектов, компоненты ВМ, MAC/SSH-ключи, импорт и сборка локальной спецификации |
 | [netbox_network.py](netbox_network.py) | Граф VM NIC/EPL/TAP/Bridge, VLAN/Prefix, сетевой preflight, создание, удаление и миграция |
+| [netbox_permissions.py](netbox_permissions.py) | Отдельная административная настройка группы, Object Permissions и членства пользователей через API |
 | [inventory.py](inventory.py) | Наблюдение libvirt: постоянный/живой XML, диски, NIC, питание, дисплей |
 | [vmcreate.py](vmcreate.py) | Валидация спецификации, создание дисков/seed/XML, сравнение и изменение постоянного XML |
 | [cloudinit.py](cloudinit.py) | Объединение Context, определение шлюзов, генерация NoCloud |
@@ -339,7 +340,40 @@ Reader поддерживает Context v1–v5. v1 хранит старое о
 
 ## Права и видимость объектов
 
-Полная таблица правил для чистой установки находится в [INSTALL.md](INSTALL.md#права-api). Существенные свойства ограничений:
+Начальная настройка описана в [INSTALL.md](INSTALL.md#права-api). [netbox_permissions.py](netbox_permissions.py) применяет следующий каталог; `CRUD` означает `view, add, change, delete`.
+
+| Object Types | Действия | Constraints |
+| --- | --- | --- |
+| `dcim.device` | view | `{"owner__users":"$user"}` |
+| `virtualization.virtualmachine` | CRUD | `{"device__owner__users":"$user"}` |
+| `virtualization.virtualdisk`, `virtualization.vminterface` | CRUD | `{"virtual_machine__device__owner__users":"$user"}` |
+| `dcim.macaddress` | CRUD | `{"vminterface__virtual_machine__device__owner__users":"$user"}` |
+| `ipam.ipaddress` | view | `[{"vminterface__virtual_machine__device__owner__users":"$user"},{"interface__device__owner__users":"$user"}]` |
+| `dcim.interface` | view | `{"device__owner__users":"$user"}` |
+| `dcim.interface` | add, change, delete | `{"device__owner__users":"$user","type":"virtual"}` |
+| `vpn.l2vpn` | CRUD | `{"owner__users":"$user","type":"epl"}` |
+| `vpn.l2vpntermination` | view | `[{"l2vpn__owner__users":"$user"},{"interface__device__owner__users":"$user"},{"vminterface__virtual_machine__device__owner__users":"$user"}]` |
+| `vpn.l2vpntermination` | add, change, delete | `{"l2vpn__owner__users":"$user","l2vpn__type":"epl"}` |
+| `extras.tag` | view | `{"slug":"vmctl-managed"}` |
+| `ipam.vlan` | view | `{"interfaces_as_untagged__device__owner__users":"$user"}` |
+| `ipam.vlangroup` | view | `{"vlans__interfaces_as_untagged__device__owner__users":"$user"}` |
+| `ipam.prefix` | view | `{"vlan__interfaces_as_untagged__device__owner__users":"$user"}` |
+| `tenancy.contactassignment` | view | `{"role__slug":"coreroot"}` |
+| `tenancy.contact` | view | `{"assignments__role__slug":"coreroot"}` |
+
+### Автоматическая настройка прав
+
+Скрипт работает с NetBox 4.5+ через `users/groups/`, `users/permissions/`, `users/users/`. У административного токена нужны права на чтение/создание группы и разрешений, изменение разрешений, а при `--user` — чтение/изменение пользователей. Обычный токен хоста таких прав не получает.
+
+`--url` переопределяет `netbox.url` из `--config`. Источник административного токена: `--token-file` → `NETBOX_ADMIN_TOKEN` → скрытый интерактивный ввод. Файл проверяется на закрытые права. Отдельный HTTP-клиент использует именно этот токен даже при заданном `NETBOX_TOKEN`; host token/config key не применяются. Поддерживаются Token/Bearer и пагинация внутри того же API.
+
+Порядок: сначала читаются группа, указанные существующие пользователи и все одноимённые правила; неоднозначности/конфликты останавливают настройку до записи. Затем создаётся отсутствующая группа, создаются/исправляются разрешения и добавляется членство пользователей. Перед PATCH пользователя повторно читаются его группы и добавляется нужная к текущему набору. Повторение после ошибки использует уже созданные объекты; `--dry-run` выполняет только чтение и показывает Constraints.
+
+Имена разрешений имеют вид `vmctl/<группа>/<ключ>`, Description — `Managed by vmctl/netbox_permissions.py`. Эти именованные правила приводятся к каталогу, включая enabled/actions/constraints/назначение группы. Совпавшее имя с другим Description, назначенным пользователем или другой группой вызывает ошибку. Ручные правила с другими именами участвуют в обычном сложении разрешений NetBox и не заменяются скриптом.
+
+`--context-id` создаёт дополнительное правило `extras.configcontext` с `{"pk__in":[11,12]}` для указанных ID. При повторном запуске с этим флагом список приводится к запрошенному; без флага существующее дополнительное правило не обрабатывается. Удаление разрешений и создание пользователей/Owner/токенов в скрипт не входят. Политика общего чтения `coreroot` соответствует каталогу; при индивидуальной изоляции Contacts используйте собственный набор правил вместо применения общего каталога целиком.
+
+Существенные свойства ограничений:
 
 - Owner Device содержит конкретного пользователя хоста. ВМ/компоненты ограничиваются связью через Device, EPL — собственным Owner.
 - Право чтения Device Interfaces включает Bridge; изменение разрешено только `type=virtual`. Общие мосты готовит администратор.
@@ -425,7 +459,7 @@ groff -Kutf8 -Tutf8 -man man/man1/vmctl.1 > /dev/null
 
 Тесты используют `unittest`, временные каталоги и mocks внешних команд. [tests/fake_netbox.py](tests/fake_netbox.py) — stateful double с объектами, фильтрами, уникальностью терминаций/имён, каскадами и внедрением ошибок. Он проверяет повторение/частичные сбои, но не заменяет реальный NetBox ORM, serializers и Object Permissions.
 
-Критические группы: [сетевая модель](tests/test_netbox_network.py), [границы provisioning](tests/test_provision.py), [UUID](tests/test_uuid_serial.py), [работающий sync](tests/test_running_sync.py), [cloud-init](tests/test_cloudinit.py), [ключи](tests/test_ssh_keys.py), [удаление](tests/test_delete.py), [импорт](tests/test_adopt.py), [проверки](tests/test_check.py).
+Критические группы: [сетевая модель](tests/test_netbox_network.py), [настройка прав](tests/test_netbox_permissions.py), [границы provisioning](tests/test_provision.py), [UUID](tests/test_uuid_serial.py), [работающий sync](tests/test_running_sync.py), [cloud-init](tests/test_cloudinit.py), [ключи](tests/test_ssh_keys.py), [удаление](tests/test_delete.py), [импорт](tests/test_adopt.py), [проверки](tests/test_check.py).
 
 При изменениях сохраняйте границы prepare/create/sync и независимость local-delete, проверяйте dry-run без побочных эффектов, продолжение частичных операций, две NIC на одном мосту, скрытые/чужие объекты и работу без локального домена. Для интеграционной проверки нужны отдельные тестовые ВМ, NetBox с токеном хоста и libvirt; успешные unit-тесты не подтверждают загрузку образа, применение cloud-init и реальные Constraints.
 

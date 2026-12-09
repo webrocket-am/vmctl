@@ -65,7 +65,7 @@ LANG=C.UTF-8 man vmctl
 
 1. **Site**, **Manufacturer**, **Device Type**, **Device Role** гипервизора и **Cluster Type**, например `QEMU-KVM`.
 2. **Cluster**, например `kvm-a`, и **Device** `hypervisor-01` с нужными Site/Type/Role. Назначьте Device этому Cluster.
-3. Пользователя `vmctl-hypervisor-01`, группу `vmctl-hosts` и отдельный **Owner** хоста. В Owner включите именно пользователя хоста и назначьте этот Owner Device. Включите пользователя в группу `vmctl-hosts`.
+3. Пользователя `vmctl-hypervisor-01` и отдельный **Owner** хоста. В Owner включите именно пользователя хоста и назначьте этот Owner Device. Группа `vmctl-hosts`, её права и членство пользователя настраиваются скриптом ниже.
 4. На Device вручную создайте интерфейс `br0` с **Type = Bridge**. Имя должно совпадать с Linux-мостом и `network.bridge`. Для каждого другого используемого моста создайте такую же запись.
 5. Тег со slug **`vmctl-managed`**, разрешённый для **DCIM → Interface** и **VPN → L2VPN**.
 6. **VLAN Group** со Scope **конкретного Cluster `kvm-a`**, VLAN реального сегмента в этой группе и IPv4/IPv6 **Prefixes**, связанные с тем же объектом VLAN. У VLAN укажите Site хоста; на Bridge — **Mode = Access**, **Untagged VLAN = этот VLAN**. Выберите нужный VRF префиксов, если он используется.
@@ -99,28 +99,19 @@ VM Interfaces, MAC, Device TAP, EPL и две терминации каждог�
 
 ### Права API
 
-В **Admin → Authentication → Permissions** создайте для группы `vmctl-hosts` следующие правила. `CRUD` означает `view, add, change, delete`; Constraints — JSON с двойными кавычками.
+Запустите [netbox_permissions.py](netbox_permissions.py) из каталога проекта с **административным API-токеном NetBox** (для superuser с Write enabled). Подставьте адрес сервера и имя созданного пользователя хоста:
 
-| Object Types | Действия | Constraints |
-| --- | --- | --- |
-| `dcim.device` | view | `{"owner__users":"$user"}` |
-| `virtualization.virtualmachine` | CRUD | `{"device__owner__users":"$user"}` |
-| `virtualization.virtualdisk`, `virtualization.vminterface` | CRUD | `{"virtual_machine__device__owner__users":"$user"}` |
-| `dcim.macaddress` | CRUD | `{"vminterface__virtual_machine__device__owner__users":"$user"}` |
-| `ipam.ipaddress` | view | `[{"vminterface__virtual_machine__device__owner__users":"$user"},{"interface__device__owner__users":"$user"}]` |
-| `dcim.interface` | view | `{"device__owner__users":"$user"}` |
-| `dcim.interface` | add, change, delete | `{"device__owner__users":"$user","type":"virtual"}` |
-| `vpn.l2vpn` | CRUD | `{"owner__users":"$user","type":"epl"}` |
-| `vpn.l2vpntermination` | view | `[{"l2vpn__owner__users":"$user"},{"interface__device__owner__users":"$user"},{"vminterface__virtual_machine__device__owner__users":"$user"}]` |
-| `vpn.l2vpntermination` | add, change, delete | `{"l2vpn__owner__users":"$user","l2vpn__type":"epl"}` |
-| `extras.tag` | view | `{"slug":"vmctl-managed"}` |
-| `ipam.vlan` | view | `{"interfaces_as_untagged__device__owner__users":"$user"}` |
-| `ipam.vlangroup` | view | `{"vlans__interfaces_as_untagged__device__owner__users":"$user"}` |
-| `ipam.prefix` | view | `{"vlan__interfaces_as_untagged__device__owner__users":"$user"}` |
-| `tenancy.contactassignment` | view | `{"role__slug":"coreroot"}` |
-| `tenancy.contact` | view | `{"assignments__role__slug":"coreroot"}` |
+```bash
+cd /opt/vmctl
+python3 netbox_permissions.py --url https://netbox.example.org --user vmctl-hypervisor-01 --dry-run
+python3 netbox_permissions.py --url https://netbox.example.org --user vmctl-hypervisor-01
+```
 
-Правила `coreroot` разрешают читать участвующие Contacts всех хостов. Вариант с изоляцией по конкретным ID и объяснение остальных ограничений — в [DEVELOPMENT.md](DEVELOPMENT.md#права-и-видимость-объектов). Для отображения имён Config Contexts в сводке можно отдельно разрешить `view extras.configcontext`; сами настройки применяются и без этого права.
+Скрипт запросит административный токен скрытым вводом. Для автоматического запуска доступны `NETBOX_ADMIN_TOKEN` или `--token-file /путь/admin.key` с правами `600`. URL можно брать из `config.toml`, опустив `--url`; обычные `netbox.key` и `NETBOX_TOKEN` для этой операции не используются.
+
+Создаются группа `vmctl-hosts` и 16 именованных правил, пользователь включается в группу. Повторный запуск обновляет эти правила без дубликатов и позволяет продолжить частично выполненную настройку. Другую группу задаёт `--group`, нескольких пользователей — повторяющийся `--user`.
+
+Каталог Constraints и поведение при существующих ручных правилах — в [DEVELOPMENT.md](DEVELOPMENT.md#права-и-видимость-объектов). Правила `coreroot` дают чтение участвующих Contacts всех хостов. Для показа имён конкретных Config Contexts можно добавить `--context-id 11 --context-id 12` с их ID; сами настройки применяются и без этого дополнительного права.
 
 ### Подключение хоста
 
