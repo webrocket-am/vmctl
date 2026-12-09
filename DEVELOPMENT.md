@@ -39,7 +39,7 @@ KVM предоставляет аппаратную виртуализацию, 
 | --- | --- | --- |
 | `prepare` | Создание planned VM и начальных компонентов/связей | Нет |
 | `create` | Чтение готовой записи; planned → staged после успеха | Новые диски, cloud-init seed, определение выключенной ВМ |
-| `sync` | Чтение; при необходимости Primary MAC и запись намерения изменения | Постоянный XML существующей ВМ, дополнительные диски, требуемое питание |
+| `sync` | Чтение; при необходимости Primary MAC и запись намерения изменения | Постоянный XML существующей ВМ, дополнительные диски, автозапуск и требуемое питание |
 | `disk` / `nic` | Изменение компонентов; у NIC также TAP/EPL | Применение к выключенной ВМ, если она уже существует |
 | `adopt` | Импорт/обновление из наблюдаемого состояния | Чтение libvirt |
 | `check` / `audit` | Чтение | Чтение и сравнение |
@@ -217,7 +217,11 @@ VLAN Group со Scope конкретного Cluster различает сети
 
 ### Питание и групповые операции
 
-`planned` означает подготовленную запись, `staged` — локально определённую ВМ без запроса запуска, `active`/`offline` — требуемое питание. `sync` выполняет `start` либо `shutdown` по этим двум статусам; команды автозапуска отдельно меняют Start on boot и libvirt autostart.
+`planned` означает подготовленную запись, `staged` — локально определённую ВМ без запроса запуска, `active`/`offline` — требуемое питание. `sync` выполняет `start` либо `shutdown` по этим двум статусам.
+
+`desired_vm_autostart` преобразует Start on boot `on`/`off` (строку или API Choice) в bool. Отсутствующее значение означает отсутствие управления этим флагом; `check` показывает «—», `audit` не считает его выключенным. `laststate` и прочие неподдерживаемые значения вызывают явную ошибку до изменений при sync; Last State нельзя выразить булевым autostart libvirt.
+
+После проверки/согласования XML `sync` независимо вызывает `reconcile_autostart`. `inspect_autostart` читает только `virsh dominfo`; команды инвентаризации используют `LC_ALL=C` для стабильного разбора полей. При расхождении сначала записывается намерение в NetBox, затем выполняется `virsh autostart [--disable] ИМЯ` и повторно проверяется флаг. Dry-run только показывает команду; совпадающее значение не записывается повторно. Изменение действует сразу без остановки/перезапуска ВМ и без переопределения XML. Команды `autostart`/`autostart-off` также меняют Start on boot и libvirt autostart.
 
 Обычный `shutdown` ждёт до 60 секунд; `--force` использует `virsh destroy`. Групповые `sync`/`adopt` продолжают обработку после ошибок отдельной ВМ, суммируют успехи/ошибки и возвращают ненулевой код при любой ошибке. Ошибка определения самого хоста/списка останавливает обход до обработки ВМ.
 
@@ -463,7 +467,7 @@ groff -Kutf8 -Tutf8 -man man/man1/vmctl.1 > /dev/null
 
 Тесты используют `unittest`, временные каталоги и mocks внешних команд. [tests/fake_netbox.py](tests/fake_netbox.py) — stateful double с объектами, фильтрами, уникальностью терминаций/имён, каскадами и внедрением ошибок. Он проверяет повторение/частичные сбои, но не заменяет реальный NetBox ORM, serializers и Object Permissions.
 
-Критические группы: [сетевая модель](tests/test_netbox_network.py), [настройка прав](tests/test_netbox_permissions.py), [границы provisioning](tests/test_provision.py), [UUID](tests/test_uuid_serial.py), [работающий sync](tests/test_running_sync.py), [cloud-init](tests/test_cloudinit.py), [ключи](tests/test_ssh_keys.py), [удаление](tests/test_delete.py), [импорт](tests/test_adopt.py), [проверки](tests/test_check.py), [консоль](tests/test_console.py).
+Критические группы: [сетевая модель](tests/test_netbox_network.py), [настройка прав](tests/test_netbox_permissions.py), [границы provisioning](tests/test_provision.py), [UUID](tests/test_uuid_serial.py), [работающий sync](tests/test_running_sync.py), [автозапуск](tests/test_autostart.py), [cloud-init](tests/test_cloudinit.py), [ключи](tests/test_ssh_keys.py), [удаление](tests/test_delete.py), [импорт](tests/test_adopt.py), [проверки](tests/test_check.py), [консоль](tests/test_console.py).
 
 При изменениях сохраняйте границы prepare/create/sync и независимость local-delete, проверяйте dry-run без побочных эффектов, продолжение частичных операций, две NIC на одном мосту, скрытые/чужие объекты и работу без локального домена. Для интеграционной проверки нужны отдельные тестовые ВМ, NetBox с токеном хоста и libvirt; успешные unit-тесты не подтверждают загрузку образа, применение cloud-init и реальные Constraints.
 

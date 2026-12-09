@@ -1,5 +1,6 @@
 """Read local libvirt inventory without changing domains."""
 
+import os
 import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -8,12 +9,25 @@ from pathlib import Path
 def _virsh(config: dict, *args: str) -> str:
     return subprocess.run(
         ["virsh", "-c", config["host"]["libvirt_uri"], *args],
-        check=True, capture_output=True, text=True,
+        check=True, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"},
     ).stdout.strip()
 
 
 def local_names(config: dict) -> list[str]:
     return sorted(set(_virsh(config, "list", "--all", "--name").splitlines()))
+
+
+def _autostart_state(dominfo: str, name: str) -> bool:
+    value = next((line.split(":", 1)[1].strip().lower() for line in dominfo.splitlines()
+                  if line.startswith("Autostart:")), "")
+    if value not in ("enable", "disable"):
+        raise ValueError(f"VM {name}: cannot read autostart state")
+    return value == "enable"
+
+
+def inspect_autostart(config: dict, name: str) -> bool:
+    """Read the persistent libvirt autostart flag without disk or live XML access."""
+    return _autostart_state(_virsh(config, "dominfo", name), name)
 
 
 def inspect_display(config: dict, name: str) -> dict:
@@ -154,10 +168,7 @@ def inspect_vm(config: dict, name: str) -> dict:
         if startup_memory is not None and startup_memory.text is not None:
             memory_mb = int(int(startup_memory.text) * units[startup_memory.get("unit", "KiB")])
     dominfo = _virsh(config, "dominfo", name)
-    autostart = next((line.split(":", 1)[1].strip().lower() for line in dominfo.splitlines()
-                      if line.startswith("Autostart:")), "")
-    if autostart not in ("enable", "disable"):
-        raise ValueError(f"VM {name}: cannot read autostart state")
+    autostart = _autostart_state(dominfo, name)
     memory_bytes = memory_mb * 1024**2
     current_vcpus = int(vcpu)
     if state == "running":
@@ -189,5 +200,5 @@ def inspect_vm(config: dict, name: str) -> dict:
         "description": root.findtext("./description") or "",
         "display": display or {"type": "none"},
         "status": "active" if state == "running" else "offline",
-        "autostart": autostart == "enable",
+        "autostart": autostart,
     }

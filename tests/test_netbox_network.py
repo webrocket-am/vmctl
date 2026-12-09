@@ -426,7 +426,8 @@ class EPLNetworkTests(unittest.TestCase):
                 patch("vmctl.local_uuid", return_value=self.record()["serial"]), \
                 patch("vmctl.verify_local_vm"), patch("vmctl.create_vm") as create, \
                 patch("vmctl.cloud_init_from_netbox") as cloud, \
-                patch("vmctl.subprocess.run", return_value=SimpleNamespace(stdout="shut off")):
+                patch("vmctl.subprocess.run", side_effect=lambda command, **kwargs: SimpleNamespace(
+                    stdout="Autostart: disable\n" if "dominfo" in command else "shut off")):
             self.assertEqual(vmctl.provision_command(self.config, Namespace(
                 command="sync", vm="guest", dry_run=False, purge=False)), 0)
         create.assert_not_called()

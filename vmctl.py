@@ -21,7 +21,7 @@ from netbox import (
     local_spec_from_netbox, normalize_vm_interface_names, patch_vm, remove_component, reserve_vm, validate_import_vm, vm_disks, vm_interfaces,
     vm_serial_uuid,
 )
-from inventory import inspect_definition, inspect_display, inspect_vm, local_names
+from inventory import inspect_autostart, inspect_definition, inspect_display, inspect_vm, local_names
 from cloudinit import cloud_init_from_netbox
 from creation_report import print_network_topology
 from vmcreate import (NAME_RE, cloud_dependency_hint, cloud_dependency_status, create_vm, host_interface_name, interface_alias, pending_purge_file, purge_pending,
@@ -49,6 +49,12 @@ def error_hint(error: Exception, command: str, name: str | None = None) -> str:
         return f"Для новой ВМ выполните vmctl --dry-run create {target}, затем vmctl create {target}."
     if command == "create" and "does not exist in netbox" in detail:
         return "Сначала выполните vmctl prepare ФАЙЛ.toml, настройте запись в NetBox и повторите create ИМЯ."
+    if "autostart" in detail and ("cannot read" in detail or "still differs" in detail):
+        return (f"Проверьте поле Autostart в virsh dominfo {target} и доступ к libvirt. "
+                f"Затем повторите vmctl --dry-run sync {target} и vmctl sync {target}.")
+    if "start on boot" in detail or "start_on_boot" in detail:
+        return ("В NetBox выберите Start on boot = On или Off. Last State не поддерживается флагом autostart libvirt. "
+                f"Затем повторите vmctl --dry-run sync {target} и vmctl sync {target}.")
     if "epl networking" in detail:
         if "invalid host tap" in detail or "unparented virtual tap" in detail:
             return ("В NetBox откройте указанный Device Interface TAP: Type = Virtual, "
@@ -309,7 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
     create.add_argument("target", metavar="ИМЯ_ИЛИ_ФАЙЛ", help="Имя существующей записи NetBox; без API-ключа — TOML-файл")
     sync = add("sync", "Перенести изменения из NetBox в уже существующие локальные ВМ. Новые ВМ не создаёт. XML работающей ВМ вступит в силу после выключения и запуска.",
                "vmctl --dry-run sync",
-               details="Без имени обработать все ВМ устройства этого хоста; с именем — одну. Отсутствующая локальная ВМ даёт ошибку; для развёртывания используйте create. Ошибка одной ВМ не останавливает остальные. Cloud-init и сеть внутри гостя не запускает.")
+               details="Без имени обработать все ВМ устройства этого хоста; с именем — одну. Start on boot = On/Off применяется к автозапуску libvirt сразу без перезапуска. Отсутствующая локальная ВМ даёт ошибку; для развёртывания используйте create. Ошибка одной ВМ не останавливает остальные. Cloud-init и сеть внутри гостя не запускает.")
     sync.add_argument("vm", nargs="?", metavar="ИМЯ", help="Одна ВМ; без имени все ВМ устройства хоста в NetBox")
     sync.add_argument("--purge", action="store_true",
                       help="Удалить файлы управляемых дисков, уже исключённых из NetBox (без имени — у всех ВМ)")
@@ -825,13 +831,13 @@ def audit(config: dict) -> int:
                 problems += 1
             status = vm.get("status")
             status = status.get("value") if isinstance(status, dict) else status
-            start = vm.get("start_on_boot")
-            start = start.get("value") if isinstance(start, dict) else start
             expected = {
                 "vcpus": int(vm["vcpus"]), "memory_mb": int(vm["memory"]),
                 "disk_mb": int(vm["disk"]),
-                "autostart": start == "on",
             }
+            autostart = desired_vm_autostart(vm)
+            if autostart is not None:
+                expected["autostart"] = autostart
             if status in ("active", "offline"):
                 expected["status"] = status
             context = (vm.get("local_context_data") or {}).get("vmctl") or {}
@@ -1120,7 +1126,8 @@ def _check_column(view: dict | None, field: str, disk_sizes: dict[str, int] | No
         return {"active": "работает", "offline": "выключена", "planned": "planned",
                 "staged": "staged"}.get(view.get("status"), "—")
     if field == "Автозапуск":
-        return "да" if view.get("autostart") else "нет"
+        value = view.get("autostart")
+        return "—" if value is None else "да" if value else "нет"
     if field == "Description":
         return view.get("description") or "—"
     if field == "Носители":
@@ -1180,7 +1187,8 @@ def check_vm(config: dict, name: str) -> int:
             if record is None:
                 netbox_error = "ВМ отсутствует на устройстве этого хоста"
             else:
-                desired = local_spec_from_netbox(record, config)
+                autostart = desired_vm_autostart(record)
+                desired = {**local_spec_from_netbox(record, config), "autostart": autostart}
         except (NetBoxError, ValueError) as error:
             netbox_error = str(error)
 
@@ -1188,8 +1196,7 @@ def check_vm(config: dict, name: str) -> int:
         return value.get("value") if isinstance(value, dict) else value
 
     if desired is not None:
-        desired = {**desired, "status": option(record.get("status")),
-                   "autostart": option(record.get("start_on_boot")) == "on"}
+        desired = {**desired, "status": option(record.get("status"))}
     basic_columns = {}
     if record is not None and desired is None:
         # A broken component must not hide independently readable VM fields.
@@ -1200,6 +1207,8 @@ def check_vm(config: dict, name: str) -> int:
         start = option(record.get("start_on_boot"))
         if start in ("on", "off"):
             basic_columns["Автозапуск"] = _check_column({"autostart": start == "on"}, "Автозапуск")
+        elif start not in (None, ""):
+            basic_columns["Автозапуск"] = f"{start} (не поддерживается)"
         if any(record.get(field) is not None for field in ("vcpus", "memory", "disk")):
             cpu, memory, disk = (str(record[field]) if record.get(field) is not None else "?"
                                  for field in ("vcpus", "memory", "disk"))
@@ -1315,6 +1324,34 @@ def check_vm(config: dict, name: str) -> int:
         wanted_paths = [item.get("path") for item in desired.get("disks", []) + desired.get("mounted_media", [])]
         print("  Пути NetBox: " + "; ".join(path for path in wanted_paths if path))
     return 1 if netbox_error or netbox_diffs else 0
+
+
+def desired_vm_autostart(record: dict) -> bool | None:
+    value = record.get("start_on_boot")
+    value = value.get("value") if isinstance(value, dict) else value
+    if value in (None, ""):
+        return None
+    if value not in ("on", "off"):
+        raise NetBoxError(f"VM {record['name']}: unsupported NetBox Start on boot {value!r}; use On or Off")
+    return value == "on"
+
+
+def reconcile_autostart(config: dict, record: dict, wanted: bool | None, dry_run: bool) -> None:
+    if wanted is None or inspect_autostart(config, record["name"]) == wanted:
+        return
+    value = "on" if wanted else "off"
+    command = ["virsh", "-c", config["host"]["libvirt_uri"], "autostart",
+               *([] if wanted else ["--disable"]), record["name"]]
+    if dry_run:
+        print(f"WOULD SET libvirt autostart {record['name']}: {value}")
+        print(shlex.join(command))
+        return
+    patch_vm(config, record["id"], {"start_on_boot": value,
+                                  "changelog_message": f"vmctl requested autostart {value} during sync"})
+    subprocess.run(command, check=True)
+    if inspect_autostart(config, record["name"]) != wanted:
+        raise ValueError(f"libvirt autostart for {record['name']} still differs from NetBox Start on boot after update")
+    print(f"Updated libvirt autostart {record['name']}: {value}")
 
 
 def reconcile_power(config: dict, record: dict, desired_status: str) -> None:
@@ -1496,6 +1533,7 @@ def sync_command(config: dict, args: argparse.Namespace) -> int:
             raise NetBoxError("adopted VM is missing locally; restore it before sync")
         raise NetBoxError(f"local VM {args.vm!r} is missing; use vmctl create {args.vm}; sync never deploys images")
     serial = verify_vm_serial(config, record, True)
+    autostart = desired_vm_autostart(record)
     missing_macs = [item for item in vm_interfaces(config, record["id"])
                     if not item.get("primary_mac_address")]
     if missing_macs and args.dry_run:
@@ -1525,6 +1563,7 @@ def sync_command(config: dict, args: argparse.Namespace) -> int:
         changed = True
         if not args.dry_run:
             verify_local_vm(vm, config)
+    reconcile_autostart(config, record, autostart, args.dry_run)
     if args.dry_run:
         if not changed:
             print(f"Local VM definition matches NetBox: {vm['name']}")
