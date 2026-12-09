@@ -35,7 +35,7 @@ mkdir -p /var/lib/libvirt/images /var/lib/libvirt/images-ro
 ### Установка программы
 
 ```bash
-git clone https://github.com/mikmayorov/vmctl.git /opt/vmctl
+git clone https://github.com/webrocket-am/vmctl.git /opt/vmctl
 cd /opt/vmctl
 cp config.example.toml config.toml
 chmod 600 config.toml
