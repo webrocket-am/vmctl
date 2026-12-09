@@ -50,6 +50,11 @@ def error_hint(error: Exception, command: str, name: str | None = None) -> str:
     if command == "create" and "does not exist in netbox" in detail:
         return "Сначала выполните vmctl prepare ФАЙЛ.toml, настройте запись в NetBox и повторите create ИМЯ."
     if "epl networking" in detail:
+        if "invalid host tap" in detail or "unparented virtual tap" in detail:
+            return ("В NetBox откройте указанный Device Interface TAP: Type = Virtual, "
+                    "Parent Interface и LAG — пустые. Связь с Linux-мостом задайте в Bridged Interface; "
+                    "Parent Interface обозначает вложенный интерфейс, а не подключение TAP к мосту. "
+                    "После исправления повторите ту же команду.")
         hint = ("Проверьте цепочку VM Interface → EPL с двумя терминациями → Virtual TAP своего Device → Bridge. "
                 "Мост и тег vmctl-managed создаёт администратор; нужны права на Interfaces/L2VPN/Terminations/VLAN/VLANGroup/Prefix. ")
         if command in ("create", "network"):
@@ -98,6 +103,11 @@ def error_hint(error: Exception, command: str, name: str | None = None) -> str:
     if "bridge" in detail or "host tap" in detail:
         return (f"Проверьте мост командой ip link show и запись vmctl.interfaces для ВМ {target} "
                 "в Context NetBox; указанный мост должен существовать на хосте.")
+    if "media virtual disk" in detail and "is missing" in detail:
+        return ("В Local Context Data ВМ сверьте vmctl.mounted_media со списком Virtual Disks. "
+                "Для уже снятого носителя удалите его элемент из mounted_media; если носителей нет, задайте []. "
+                "Для нужного носителя восстановите Virtual Disk с указанным именем, размером и путём в Description. "
+                "Сохраните остальные поля Context.")
     if "iso file is missing" in detail or "iso path" in detail or "media virtual disk" in detail:
         return "Проверьте путь ISO в Description соответствующего Virtual Disk NetBox и наличие файла на хосте."
     if "disk" in detail and ("differs" in detail or "missing" in detail):
@@ -285,6 +295,9 @@ def build_parser() -> argparse.ArgumentParser:
                   "vmctl cat guest", details="Постоянный XML действует при следующем запуске. Вывод может содержать пароль дисплея.")
     cat_cmd.add_argument("vm", metavar="ИМЯ", help="Имя локальной ВМ")
     cat_cmd.add_argument("--live", action="store_true", help="Показать текущий XML работающей ВМ вместо постоянного")
+    add("console", "Подключиться к последовательной консоли работающей ВМ через libvirt.",
+        "vmctl console guest", details="Выход из консоли: Ctrl+]. Используется host.libvirt_uri из config.toml. В госте должна быть настроена последовательная консоль.").add_argument(
+            "vm", metavar="ИМЯ", help="Имя локальной ВМ")
 
     prepare = add("prepare", "Создать новую ВМ и начальные компоненты только в NetBox. Нужен API-ключ; локальное развёртывание выполняется отдельно через create.",
                   "vmctl prepare local/guest.toml",
@@ -373,6 +386,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("Просмотр", [
             ("list", "ВМ: питание, ресурсы, IP, дисплей"),
             ("cat", "Полный XML одной ВМ; --live: работающая"),
+            ("console", "Последовательная консоль ВМ; выход Ctrl+]"),
             ("check", "Проверить хост или показать подробности ВМ"),
             ("audit", "Сверить ВМ с NetBox"),
             ("network", "NetBox: связи NIC/TAP/мост и адресные префиксы"),
@@ -1176,6 +1190,21 @@ def check_vm(config: dict, name: str) -> int:
     if desired is not None:
         desired = {**desired, "status": option(record.get("status")),
                    "autostart": option(record.get("start_on_boot")) == "on"}
+    basic_columns = {}
+    if record is not None and desired is None:
+        # A broken component must not hide independently readable VM fields.
+        basic = {"uuid": record.get("serial"), "description": record.get("description"),
+                 "status": option(record.get("status"))}
+        for label in ("UUID", "Description", "Питание"):
+            basic_columns[label] = _check_column(basic, label)
+        start = option(record.get("start_on_boot"))
+        if start in ("on", "off"):
+            basic_columns["Автозапуск"] = _check_column({"autostart": start == "on"}, "Автозапуск")
+        if any(record.get(field) is not None for field in ("vcpus", "memory", "disk")):
+            cpu, memory, disk = (str(record[field]) if record.get(field) is not None else "?"
+                                 for field in ("vcpus", "memory", "disk"))
+            # VM.disk is the aggregate including media, not verified writable disks.
+            basic_columns["CPU/RAM/HDD"] = f"{cpu} / {memory} MiB / {disk} MiB (всего)"
     def sizes(view: dict | None) -> tuple:
         return tuple(sorted((item.get("path"), item.get("size_mb")) for item in view.get("disks", []))) if view else ()
     local_sizes = {item.get("path"): item.get("size_mb") for item in local.get("disks", [])}
@@ -1239,7 +1268,7 @@ def check_vm(config: dict, name: str) -> int:
             netbox_diffs.append(label)
         if xml_diff:
             pending.append(label)
-        netbox_value = _check_column(desired, label)
+        netbox_value = _check_column(desired, label) if desired is not None else basic_columns.get(label, "—")
         if label == "Питание":
             xml_value, mem_value = "—", _check_column(local, label)
         elif label == "Автозапуск":
@@ -1261,6 +1290,8 @@ def check_vm(config: dict, name: str) -> int:
     if netbox_error:
         print(f"NetBox: {netbox_error}")
         print(f"Что сделать: {error_hint(NetBoxError(netbox_error), 'check', name)}")
+        if basic_columns:
+            print("Стандартные поля NetBox показаны без полной сверки компонентов.")
     if pending:
         print("Ожидают перезапуска: " + ", ".join(pending))
     if netbox_diffs:
@@ -1676,6 +1707,7 @@ def main() -> int:
         return result
 
     virsh_args = {
+        "console": ["console", getattr(args, "vm", "")],
         "start": ["start", getattr(args, "vm", "")],
         "reboot": ["reboot", getattr(args, "vm", "")],
         "autostart": ["autostart", getattr(args, "vm", "")],

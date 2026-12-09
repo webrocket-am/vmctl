@@ -103,6 +103,27 @@ class AdoptReconcileTests(unittest.TestCase):
                      and item[2]["name"] == "media-sda")
         self.assertEqual((media["description"], media["size"]), (str(iso), 1))
 
+    def test_stale_media_reference_is_explicit_and_clearing_it_restores_an_imported_spec(self):
+        record = {**RECORD, "serial": UUID, "disk": 20480,
+                  "local_context_data": {"vmctl": {"version": 3, "source": "existing",
+                    "mounted_media": [{"name": "media-sda", "target": "sda"}]}}}
+        disks = [{"id": 5, "name": "guest", "size": 20480, "description": "/images/guest.qcow2"}]
+        with patch("netbox.vm_disks", return_value=disks), patch("netbox.vm_interfaces", return_value=[]), \
+                patch("netbox._request") as request, patch("netbox.patch_vm") as update:
+            with self.assertRaises(netbox.NetBoxError) as raised:
+                netbox.local_spec_from_netbox(record, {})
+            self.assertIn("media Virtual Disk 'media-sda' is missing", str(raised.exception))
+            self.assertIn("local_context_data.vmctl.mounted_media", str(raised.exception))
+            self.assertIn("source='existing'", str(raised.exception))
+            self.assertEqual(record["local_context_data"]["vmctl"]["mounted_media"], [
+                {"name": "media-sda", "target": "sda"}])
+            record["local_context_data"]["vmctl"]["mounted_media"] = []
+            spec = netbox.local_spec_from_netbox(record, {})
+        self.assertEqual(spec["mounted_media"], [])
+        self.assertEqual(spec["disks"][0]["path"], "/images/guest.qcow2")
+        request.assert_not_called()
+        update.assert_not_called()
+
     def test_dry_run_plans_existing_vm_with_media_without_writes(self):
         with patch("netbox.vm_disks", return_value=[]), \
              patch("netbox.vm_interfaces", return_value=[]), \

@@ -4,6 +4,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
+from netbox import NetBoxError
 from vmctl import _check_heading, _check_table, check_host, check_vm
 
 
@@ -107,6 +108,40 @@ class CheckTests(unittest.TestCase):
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(check_vm(CONFIG, "guest"), 1)
         self.assertIn("Расхождение NetBox: CPU/RAM/HDD", output.getvalue())
+
+    def test_invalid_inventory_keeps_standard_netbox_fields_visible_without_claiming_a_full_match(self):
+        persistent = {"uuid": "00000000-0000-4000-8000-000000000001", "vcpus": 2,
+                      "memory_mb": 2048, "description": "Local description",
+                      "disks": [{"path": "/disk.qcow2", "target": "vda"}],
+                      "mounted_media": [], "interfaces": [], "display": {"type": "none"}}
+        local = {**persistent, "status": "offline", "autostart": False,
+                 "disks": [{"path": "/disk.qcow2", "size_mb": 10240}]}
+        record = {"name": "guest", "serial": persistent["uuid"], "vcpus": "2.00", "memory": 2048,
+                  "disk": 10240, "description": "NetBox description",
+                  "status": {"value": "offline"}, "start_on_boot": {"value": "off"}}
+        error = NetBoxError("media Virtual Disk 'media-sda' is missing; "
+                            "referenced by local_context_data.vmctl.mounted_media (source='existing')")
+        with (patch("vmctl.inspect_vm", return_value=local),
+              patch("vmctl.inspect_definition", return_value=persistent),
+              patch("vmctl.has_netbox_key", return_value=True),
+              patch("vmctl.find_device", return_value=(1, 2)),
+              patch("vmctl.list_vms", return_value=[record]),
+              patch("vmctl.local_spec_from_netbox", side_effect=error),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(check_vm(CONFIG, "guest"), 1)
+        report = output.getvalue()
+        self.assertIn("ВМ: guest (Ошибка NetBox)", report)
+        self.assertIn("vmctl.mounted_media", report)
+        self.assertIn("Для уже снятого носителя", report)
+        self.assertIn("2.00 / 2048 MiB / 10240 MiB (всего)", report)
+        self.assertRegex(report, r"UUID\s+00000000-0000-4000-8000-000000000001\s+00000000")
+        self.assertRegex(report, r"Автозапуск\s+нет\s+нет\s+—")
+        self.assertRegex(report, r"Питание\s+выключена\s+—\s+выключена")
+        self.assertIn("NetBox description", report)
+        self.assertIn("без полной сверки компонентов", report)
+        self.assertNotIn("Расхождение NetBox:", report)
+        self.assertNotIn("Состояния согласованы", report)
+        self.assertRegex(report, r"Носители\s+—\s+disk.qcow2")
 
 
 if __name__ == "__main__":

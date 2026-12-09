@@ -845,7 +845,11 @@ def local_spec_from_netbox(record: dict, config: dict | None = None) -> dict:
             elif item.get("path"):
                 wanted_media.append(item)
             else:
-                raise NetBoxError(f"media Virtual Disk {item.get('name')!r} is missing")
+                raise NetBoxError(
+                    f"media Virtual Disk {item.get('name')!r} is missing; "
+                    "referenced by local_context_data.vmctl.mounted_media "
+                    f"(source={context.get('source')!r})"
+                )
         directory = context.get("storage_directory") or config.get("storage", {}).get("directory")
         paths = context.get("disk_paths_by_name") or {}
         if not isinstance(paths, dict):

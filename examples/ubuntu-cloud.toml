@@ -91,7 +91,7 @@
 # Пароль консоли задаётся в Context как vmctl.cloud_init.root_password (строка).
 # Если поля нет или оно равно "", cloud-init выполнит passwd -d root на
 # финальном этапе первого запуска для консольного входа без пароля.
-#   virsh -c qemu:///system console example-ubuntu
+#   vmctl console example-ubuntu
 # Введите root в login: и заданный пароль, если он не пустой; выход — Ctrl + ].
 # SSH остаётся по ключам. До настройки cloud-init пароль root заблокирован.
 # Для существующей ВМ используйте passwd root или passwd -d root вручную;

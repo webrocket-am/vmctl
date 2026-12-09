@@ -86,7 +86,7 @@
 # SSH-аутентификация паролем отключена; корневая файловая система расширяется.
 # Пароль консоли задаётся строкой vmctl.cloud_init.root_password. Отсутствие поля
 # или "" выбирает пустой пароль через passwd -d root на финальном этапе:
-#   virsh -c qemu:///system console example-debian
+#   vmctl console example-debian
 # Введите root в login: и заданный пароль, если он не пустой; выход — Ctrl + ].
 # SSH остаётся по ключам. До настройки cloud-init пароль root заблокирован;
 # для существующей ВМ используйте passwd root или passwd -d root, а не sync.

@@ -218,6 +218,45 @@ class EPLNetworkTests(unittest.TestCase):
         self.api.tables["virtualization/interfaces"][70].update(name=name, description="Administrator note")
         return [{"name": "inet", "host_dev": name, "bridge": "br1", "mac_address": "52:54:00:00:00:01"}]
 
+    def test_migration_identifies_invalid_existing_tap_and_can_continue_after_manual_correction(self):
+        for invalid in ({"type": {"value": "1000base-t", "label": "1000BASE-T"}},
+                        {"parent": {"id": 20, "name": "br1"}},
+                        {"lag": {"id": 22, "name": "bond0"}}):
+            with self.subTest(invalid=invalid):
+                self.api.__init__()
+                observed = self.legacy_setup()
+                self.api.put("dcim/interfaces", id=21, device=10, name="vm-guest-old", type="virtual",
+                             parent=None, lag=None, bridge=None, tags=[])
+                self.api.tables["dcim/interfaces"][21].update(invalid)
+                snapshot = copy.deepcopy(self.api.tables)
+                self.api.calls.clear()
+                with self.assertRaises(netbox.NetBoxError) as raised:
+                    network.migrate_interfaces(self.config, self.record(), observed, False, True)
+                detail = str(raised.exception)
+                self.assertIn("invalid host TAP 'vm-guest-old'", detail)
+                self.assertIn("Device beer (ID 10)", detail)
+                self.assertIn("interface ID 21", detail)
+                self.assertIn("Type=", detail)
+                self.assertIn("Parent Interface=", detail)
+                self.assertIn("LAG=", detail)
+                self.assertIn("Bridged Interface=empty", detail)
+                for field in ("parent", "lag"):
+                    if field in invalid:
+                        self.assertIn(invalid[field]["name"], detail)
+                hint = vmctl.error_hint(raised.exception, "adopt", "guest")
+                self.assertIn("Bridged Interface", hint)
+                self.assertIn("Parent Interface и LAG — пустые", hint)
+                self.assertNotIn("--interfaces-only", hint)
+                self.assertEqual(self.api.tables, snapshot)
+                self.assertEqual(self.api.writes(), [])
+                self.api.tables["dcim/interfaces"][21].update(type="virtual", parent=None, lag=None, bridge=20)
+                self.api.calls.clear()
+                network.migrate_interfaces(self.config, self.record(), observed, False, True)
+                self.assertEqual(self.nic()["name"], "eth0")
+                self.assertEqual(network.resolve_interface(self.config, self.record(), self.nic())["host_interface_id"], 21)
+                self.assertEqual(self.api.tables["ipam/ip-addresses"], snapshot["ipam/ip-addresses"])
+                self.assertFalse(any(method == "POST" and path == "dcim/interfaces/" for method, path, _ in self.api.writes()))
+
     def test_migration_renames_without_recreating_nics_or_touching_ipam_or_libvirt(self):
         observed = self.legacy_setup()
         addresses = copy.deepcopy(self.api.tables["ipam/ip-addresses"])

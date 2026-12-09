@@ -118,6 +118,27 @@ def _nic_terms(config: dict, interface_id: int) -> list[dict]:
             and item.get("assigned_object_id") == interface_id]
 
 
+def _validate_tap(tap: dict) -> None:
+    if choice(tap.get("type")) == "virtual" and not tap.get("parent") and not tap.get("lag"):
+        return
+
+    def reference(value):
+        if not value:
+            return "empty"
+        if isinstance(value, dict):
+            label = value.get("name") or value.get("display")
+            return f"{label} (ID {value['id']})" if label else f"ID {value['id']}"
+        return f"ID {value}"
+
+    raise NetBoxError(
+        f"EPL networking: invalid host TAP {tap.get('name')!r} on Device {reference(tap.get('device'))} "
+        f"(interface ID {tap['id']}): Type={choice(tap.get('type'))!r}; "
+        f"Parent Interface={reference(tap.get('parent'))}; LAG={reference(tap.get('lag'))}; "
+        f"Bridged Interface={reference(tap.get('bridge'))}; "
+        "expected Type=Virtual with empty Parent Interface and LAG"
+    )
+
+
 def _connection(config: dict, record: dict, nic: dict, *, pools: bool = True) -> dict:
     terms = _nic_terms(config, nic["id"])
     if len(terms) != 1:
@@ -136,8 +157,7 @@ def _connection(config: dict, record: dict, nic: dict, *, pools: bool = True) ->
     device_id = object_id(record.get("device"))
     if object_id(tap.get("device")) != device_id:
         raise NetBoxError(f"EPL networking: TAP {tap.get('name')!r} is on another host Device")
-    if choice(tap.get("type")) != "virtual" or tap.get("parent") or tap.get("lag"):
-        raise NetBoxError(f"EPL networking: TAP {tap.get('name')!r} must be Virtual with empty Parent Interface and LAG")
+    _validate_tap(tap)
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", tap.get("name", "")):
         raise NetBoxError("EPL networking: host TAP name must be 1-15 Linux interface characters")
     bridge_id = object_id(tap.get("bridge"))
@@ -291,8 +311,7 @@ def ensure_link(config: dict, record: dict, nic: dict, bridge_name: str, *, host
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", host_dev or ""):
         raise NetBoxError("EPL networking: TAP name must be 1-15 Linux interface characters")
     if tap:
-        if choice(tap.get("type")) != "virtual" or tap.get("parent") or tap.get("lag"):
-            raise NetBoxError("EPL networking: host interface is not an unparented Virtual TAP")
+        _validate_tap(tap)
         if not _managed(tap) and not adopt:
             raise NetBoxError("EPL networking: host TAP name is occupied by an unmanaged interface")
         tap_terms = _terms(config, interface_id=tap["id"])

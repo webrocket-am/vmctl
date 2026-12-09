@@ -44,6 +44,7 @@ KVM предоставляет аппаратную виртуализацию, 
 | `adopt` | Импорт/обновление из наблюдаемого состояния | Чтение libvirt |
 | `check` / `audit` | Чтение | Чтение и сравнение |
 | `network` | Чтение графа и IPAM | Нет, libvirt не нужен |
+| `console` | Нет | Интерактивный `virsh console` с терминалом вызывающего процесса |
 | `list` | Чтение primary IP при наличии ключа | Инвентаризация, обновление ссылок `current-guest/` |
 | Команды питания/автозапуска | Запись запрошенного значения перед локальной командой | `virsh` |
 | `delete local` | Нет | Undefine, переименование дисков, очистка seed/состояния |
@@ -266,8 +267,10 @@ VLAN Group со Scope конкретного Cluster различает сети
 - `inspect_definition(inactive=True)` читает постоянный XML без запросов размеров дисков; `inactive=False` читает live XML.
 - `inspect_vm` читает фактическое состояние, ёмкости через `domblkinfo`, питание/автозапуск, подключённые носители и допустимость типов устройств. Для работающей ВМ его порядок NIC относится к live XML.
 - `check guest` сравнивает NetBox/persistent/live по колонкам; IP показывает только из NetBox. В live-колонке master TAP читается из Linux. Несогласованные строки выделяются, пути XML/дисков/носителей печатаются отдельно.
+- При ошибке разбора компонентов `check` сохраняет видимость стандартных полей VM (UUID, ресурсы, статус, автозапуск, Description), но возвращает ошибку без утверждения о полной сверке. HDD в таком режиме — общий Disk NetBox, включая носители, с пометкой «всего». Отсутствующий media Virtual Disk диагностируется как ссылка из `vmctl.mounted_media`; чтение не удаляет её автоматически.
 - `audit` сообщает MISSING NETBOX/LOCAL, DIFF, INVALID. Если persistent соответствует NetBox, а live отстаёт, печатает PENDING RESTART без ошибочного сравнения ожидающих ресурсов. Для v5 проверяет и имя TAP.
 - `network` читает граф без локального домена и без обязательного назначения IP; показывает MAC, назначенные адреса, VLAN/группу и пулы.
+- `console` передаёт терминал `virsh -c <host.libvirt_uri> console <имя>` без захвата stdin/stdout/stderr. NetBox не запрашивается; код завершения `virsh` возвращается вызывающему процессу, а dry-run только печатает команду. Выход из сессии — `Ctrl+]`.
 - `doctor`/`check` хоста проверяют инструменты, libvirt, хранилище, мост и базовое чтение Device/VM. Они не подтверждают весь набор прав записи, Contacts или пригодность firmware.
 - `creation_report` показывает только количество ключей и политику пароля. `cat`/`check guest` могут раскрывать пароль дисплея из XML; произвольный `user_data` в сводке не печатается.
 
@@ -454,12 +457,13 @@ git diff --check
 ./vmctl -h
 ./vmctl network -h
 ./vmctl adopt -h
+./vmctl console -h
 groff -Kutf8 -Tutf8 -man man/man1/vmctl.1 > /dev/null
 ```
 
 Тесты используют `unittest`, временные каталоги и mocks внешних команд. [tests/fake_netbox.py](tests/fake_netbox.py) — stateful double с объектами, фильтрами, уникальностью терминаций/имён, каскадами и внедрением ошибок. Он проверяет повторение/частичные сбои, но не заменяет реальный NetBox ORM, serializers и Object Permissions.
 
-Критические группы: [сетевая модель](tests/test_netbox_network.py), [настройка прав](tests/test_netbox_permissions.py), [границы provisioning](tests/test_provision.py), [UUID](tests/test_uuid_serial.py), [работающий sync](tests/test_running_sync.py), [cloud-init](tests/test_cloudinit.py), [ключи](tests/test_ssh_keys.py), [удаление](tests/test_delete.py), [импорт](tests/test_adopt.py), [проверки](tests/test_check.py).
+Критические группы: [сетевая модель](tests/test_netbox_network.py), [настройка прав](tests/test_netbox_permissions.py), [границы provisioning](tests/test_provision.py), [UUID](tests/test_uuid_serial.py), [работающий sync](tests/test_running_sync.py), [cloud-init](tests/test_cloudinit.py), [ключи](tests/test_ssh_keys.py), [удаление](tests/test_delete.py), [импорт](tests/test_adopt.py), [проверки](tests/test_check.py), [консоль](tests/test_console.py).
 
 При изменениях сохраняйте границы prepare/create/sync и независимость local-delete, проверяйте dry-run без побочных эффектов, продолжение частичных операций, две NIC на одном мосту, скрытые/чужие объекты и работу без локального домена. Для интеграционной проверки нужны отдельные тестовые ВМ, NetBox с токеном хоста и libvirt; успешные unit-тесты не подтверждают загрузку образа, применение cloud-init и реальные Constraints.
 
