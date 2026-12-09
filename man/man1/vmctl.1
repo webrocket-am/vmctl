@@ -345,9 +345,8 @@ IPv4/IPv6 Prefixes в IPAM должны ссылаться на тот же об
 Если VLAN не задан, EPL поддерживается, но списка префиксов не будет.
 Gateway/DNS остаются параметрами cloud-init в Context кластера/хоста/ВМ.
 .PP
-Новые prepare создают vmctl.version=5. Старые v1-v4 читаются до миграции.
-Пример миграции с сохранением назначенных IP:
-.BR "vmctl --dry-run adopt ИМЯ --interfaces-only --rename-interfaces" .
+prepare создаёт vmctl.version=5. Алгоритм импорта и совместимость схем
+описаны в /opt/vmctl/DEVELOPMENT.md.
 .SH ПРАВА NETBOX ДЛЯ CLOUD-INIT
 Кроме основных прав на ВМ, Device, диски, интерфейсы, MAC и IP нужны
 .B view
@@ -370,15 +369,16 @@ vmctl check не проверяет Contacts. Для новой подготов
 .BR "vmctl --dry-run create ИМЯ" .
 Сверьте видимые назначения coreroot на всех трёх уровнях с администратором:
 ограниченные списки могут возвращать HTTP 200 с неполным набором объектов.
-Полная таблица прав и пример отдельной проверки API без вывода ключей —
-в разделе «NetBox: данные и права» README.md.
+Полная таблица прав — в /opt/vmctl/INSTALL.md, раздел «Права API».
+Пример отдельной проверки API без вывода ключей — в
+/opt/vmctl/DEVELOPMENT.md, раздел «Проверка API под токеном хоста».
 .PP
 Для v5 также нужны права на dcim.interface (просмотр моста и CRUD собственных
 Virtual TAP), vpn.l2vpn и vpn.l2vpntermination. EPL получает Owner хоста;
 терминации читаются через Owner EPL или собственные конечные интерфейсы.
 Нужны view на тег vmctl-managed, VLAN/его группу и связанные Prefixes, а также
 на IP собственных хостовых TAP для проверки удаления. Права создавать мосты,
-VLAN, Prefixes и IP токену vmctl не требуются. Точные Constraints — в README.
+VLAN, Prefixes и IP токену vmctl не требуются. Точные Constraints — в INSTALL.md.
 .SH КОДЫ ВЫХОДА
 .TP
 .B 0
@@ -429,7 +429,8 @@ API-токен NetBox; файл доступен только владельцу
 на ВМ, Device и кластере (custom field sshpublickey), а также из списка
 vmctl.cloud_init.root_ssh_authorized_keys в Context ВМ.
 Шлюзы и DNS задаются через vmctl.cloud_init; шлюз также может быть найден
-в default routes хоста через соответствующий мост. Полная схема — в README.
+в default routes хоста через соответствующий мост. Настройки описаны в USE.md,
+алгоритм — в DEVELOPMENT.md.
 Запись network выбирается по имени VM Interface в NetBox либо по имени его моста.
 Настройки чужих NIC/мостов и шлюзы семейств IP, отсутствующих на выбранном NIC,
 не блокируют автоматический поиск default gateway для текущей ВМ.
@@ -446,8 +447,6 @@ vmctl.cloud_init.root_password в Context ВМ.
 Непустой пароль задаётся стандартным модулем cloud-init chpasswd (без принудительной
 смены при входе). Если поле отсутствует или равно пустой строке, на финальном
 этапе первого запуска выполняется passwd -d root для консоли без пароля.
-Старое поле vmctl.root_password нужно перенести внутрь cloud_init;
-при его наличии create выдаст явную ошибку вместо применения пустого пароля.
 Пустая строка ВМ переопределяет унаследованный пароль; null и нестроковые значения
 не принимаются. Пароль скрыт в сводке create, но хранится в Context и user-data/seed.
 Файлы cloud-init и seed создаются с правами 600, каталог состояния — 700.
@@ -486,7 +485,11 @@ https://github.com/mikmayorov/vmctl
 .B virt-install --cloud-init
 формирует XML первого запуска, который vmctl определяет без запуска ВМ.
 .PP
-Полное руководство по установке, NetBox и libvirt:
-.BR /opt/vmctl/README.md .
+Установка хоста и сущностей NetBox:
+.BR /opt/vmctl/INSTALL.md .
+Использование:
+.BR /opt/vmctl/USE.md .
+Архитектура и алгоритмы:
+.BR /opt/vmctl/DEVELOPMENT.md .
 Для краткой справки используйте
 .BR "vmctl -h" .

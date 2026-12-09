@@ -12,10 +12,10 @@
 #    Рабочий каталог дисков и мост должны существовать. Arch — гостевая ОС,
 #    переустанавливать хост не требуется. Используются q35, virtio,
 #    CPU host-passthrough и UEFI без Secure Boot для загрузчика Arch.
-#    В NetBox вручную создайте мост на Device (Type=Bridge) и тег vmctl-managed
+#    В NetBox назначьте Device его Owner, создайте мост (Type=Bridge) и тег vmctl-managed
 #    для Device Interfaces/L2VPN. Для пулов: VLAN Group Scope=этот Cluster,
 #    VLAN сегмента, мост Mode=Access/Untagged VLAN; IPv4/IPv6 Prefixes — с этим VLAN.
-#    Права Interfaces/L2VPN/Terminations/VLAN/Prefix/Tag описаны в README.
+#    Права Interfaces/L2VPN/Terminations/VLAN/Prefix/Tag описаны в INSTALL.md.
 #
 # 2. Скачайте официальный cloudimg из проекта Arch Linux arch-boxes:
 #      install -d /var/lib/libvirt/images-ro
@@ -51,8 +51,8 @@
 #    У API-пользователя нужны view tenancy.contactassignment на назначения
 #    всех трёх уровней и view tenancy.contact на соответствующие Contacts.
 #    Отдельные view contactrole, extras.customfield и extras.configcontext
-#    для этого не нужны. Constraints и проверка токеном — в разделе README
-#    «NetBox: данные и права».
+#    для этого не нужны. Права — INSTALL.md, раздел «Права API».
+#    Проверка токеном — DEVELOPMENT.md, «Проверка API под токеном хоста».
 #
 # 6. Настройте шлюзы и DNS в Context (см. ниже), затем создайте выключенную ВМ:
 #      vmctl --dry-run create example-arch
@@ -176,4 +176,4 @@ image = "/var/lib/libvirt/images-ro/Arch-Linux-x86_64-cloudimg.qcow2"
 # root_ssh_authorized_keys необязателен при наличии ключей Contacts: удалите
 # поле или замените REPLACE_WITH_PUBLIC_KEY реальным ключом. Ключи из Context
 # не меняются и при совпадении имеют приоритет над Contacts; дубликаты убираются.
-# Подробности: README.md, раздел «Cloud Images и cloud-init».
+# Использование и cloud-init: USE.md. Подготовка хоста и NetBox: INSTALL.md.

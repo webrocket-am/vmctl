@@ -11,9 +11,9 @@
 #    check должен показать наличие virt-install, xorriso, ip и ISO-builder.
 #    В config.toml должны быть настроены libvirt, storage.directory, network.bridge
 #    и подключение к NetBox. Каталог дисков и сетевой мост должны существовать.
-#    В NetBox вручную заведите этот мост на Device хоста: Type=Bridge.
-#    Создайте тег vmctl-managed для Device Interfaces и L2VPN, выдайте новые
-#    права по README. Для связи с пулами: VLAN Group со Scope=этот Cluster,
+#    В NetBox назначьте Device хоста его Owner и вручную заведите мост: Type=Bridge.
+#    Создайте тег vmctl-managed для Device Interfaces и L2VPN, выдайте
+#    права по INSTALL.md. Для связи с пулами: VLAN Group со Scope=этот Cluster,
 #    VLAN сегмента, у моста Mode=Access/Untagged VLAN, у IPv4/IPv6 Prefix — тот же VLAN.
 #    Образ должен уже лежать по пути image ниже. Вариант amd64v3 требует CPU
 #    с поддержкой x86-64-v3; ВМ создаётся с UEFI без Secure Boot
@@ -52,9 +52,9 @@
 #    трёх уровней и view tenancy.contact на соответствующие Contacts.
 #    Роль и sshpublickey приходят вложенными; отдельные view contactrole,
 #    extras.customfield и extras.configcontext для этого не требуются.
-#    Constraints и проверка токеном: README.md, «NetBox: данные и права».
+#    Права — INSTALL.md, «Права API»; проверка токеном — DEVELOPMENT.md.
 #    Для сети v5 также нужны dcim.interface, vpn.l2vpn/l2vpntermination,
-#    view extras.tag, ipam.vlan/ipam.vlangroup/ipam.prefix и чтение IP своих TAP (README).
+#    view extras.tag, ipam.vlan/ipam.vlangroup/ipam.prefix и чтение IP своих TAP (INSTALL.md).
 #
 # 5. Проверьте план и создайте выключенную ВМ на хосте:
 #      vmctl --dry-run create example-ubuntu
@@ -200,4 +200,4 @@ image = "/var/lib/libvirt/images-ro/ubuntu-26.04-server-cloudimg-amd64v3.img"
 #   Ключ из Context сохраняется без изменения комментария и имеет приоритет
 #   над тем же ключом из Contacts. Дубликаты удаляются по типу и данным ключа.
 #
-# Полное описание: README.md, раздел «Cloud Images и cloud-init».
+# Использование и cloud-init: USE.md. Подготовка хоста и NetBox: INSTALL.md.
