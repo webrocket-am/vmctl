@@ -16,7 +16,7 @@
 prepare ФАЙЛ.toml → настройка IP/Contacts/Context в NetBox → create ИМЯ → start ИМЯ
 ```
 
-`prepare` создаёт запись и компоненты в NetBox. `create` развёртывает новую локальную ВМ; cloud images и cloud-init seed создаются только здесь. `sync` применяет изменения к уже существующей ВМ.
+`prepare` создаёт запись и компоненты в NetBox. `create` развёртывает новую локальную ВМ; cloud images и cloud-init seed создаются только здесь. `sync` применяет изменения к уже существующей ВМ. `resize` выключает ВМ, увеличивает диски до размеров из NetBox и запускает заново.
 
 Сеть описывается штатными объектами NetBox: **VM Interface ↔ EPL ↔ Device TAP → Bridge → VLAN → Prefixes**. Конкретные IP назначаются администратором в IPAM.
 

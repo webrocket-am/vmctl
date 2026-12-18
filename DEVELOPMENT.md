@@ -28,6 +28,7 @@ KVM предоставляет аппаратную виртуализацию, 
 | [cloudinit.py](cloudinit.py) | Объединение Context, определение шлюзов, генерация NoCloud |
 | [creation_report.py](creation_report.py) | Сводка создания, источники настроек и сетевая топология |
 | [vmdelete.py](vmdelete.py) | Независимое локальное удаление, журнал и датированные `.purge`-файлы |
+| [vmresize.py](vmresize.py) | Grow-only resize образов с выключением/запуском, проверками и продолжением после сбоя |
 
 ## Источники истины и границы операций
 
@@ -40,6 +41,7 @@ KVM предоставляет аппаратную виртуализацию, 
 | `prepare` | Создание planned VM и начальных компонентов/связей | Нет |
 | `create` | Чтение готовой записи; planned → staged после успеха | Новые диски, cloud-init seed, определение выключенной ВМ |
 | `sync` | Чтение; при необходимости Primary MAC и запись намерения изменения | Постоянный XML существующей ВМ, дополнительные диски, автозапуск и требуемое питание |
+| `resize` | Чтение размеров Virtual Disks; статус offline/active перед локальными действиями | Штатное выключение, рост qcow2/raw, запуск и проверка ёмкости |
 | `disk` / `nic` | Изменение компонентов; у NIC также TAP/EPL | Применение к выключенной ВМ, если она уже существует |
 | `adopt` | Импорт/обновление из наблюдаемого состояния | Чтение libvirt |
 | `check` / `audit` | Чтение | Чтение и сравнение |
@@ -225,6 +227,20 @@ VLAN Group со Scope конкретного Cluster различает сети
 
 Обычный `shutdown` ждёт до 60 секунд; `--force` использует `virsh destroy`. Групповые `sync`/`adopt` продолжают обработку после ошибок отдельной ВМ, суммируют успехи/ошибки и возвращают ненулевой код при любой ошибке. Ошибка определения самого хоста/списка останавливает обход до обработки ВМ.
 
+### Offline resize
+
+`resize_command` требует запись NetBox с компонентами v2–v5, существующий локальный домен, совпадающий Serial и отсутствие незавершённого удаления/сетевой миграции. Размеры берутся из `spec.disks[].size_mb` без округления в ГиБ; носители не участвуют. Поддерживается локальное соединение qemu/qemu+unix и обычные qcow2/raw-файлы.
+
+`vmresize._plan` сверяет UUID, точный набор путей/targets/formats live и persistent XML, положительные размеры, доступ к файлам, inode, отсутствие readonly/shareable/backingStore и snapshot metadata. Для работающей ВМ ёмкость читается через domblkinfo без открытия занятого образа; для выключенной — через qemu-img info. Проверяются диски других доменов (включая доступные backingStore) и совпадение inode, чтобы поймать hardlink/общие образы. Любое уменьшение отклоняется до выключения.
+
+При наличии роста берётся nonblocking flock и атомарно сохраняется закрытый журнал `state/resize/<имя>.json`: URI, UUID, фаза, пути/имена/targets/formats, inode и исходные/целевые ёмкости. Пароли дисплея/Context в журнал не копируются. Фазы: `stopping` → `growing` → `starting`. NetBox получает намерение `offline` до shutdown/роста и `active` до start.
+
+Выключение только штатное с ожиданием до 60 секунд. После остановки повторно проверяется весь план и **все** образы до первого изменения; info выявляет также внутренние snapshots, backing chains и шифрование образа. Затем каждый меньший образ увеличивается через `qemu-img resize -f FORMAT PATH BYTES`, без `--shrink` и force-share, и ёмкость проверяется повторно. Виртуальный размер растёт с обычной политикой выделения пространства формата; это не предварительное резервирование всей ёмкости на хосте.
+
+После роста всех образов сохраняется `starting`, запускается ВМ, проверяются domblkinfo и состояние running; только после этого журнал удаляется. Ошибка оставляет журнал для повторения. При повторном вызове нельзя изменить план, URI/UUID или inode; уже увеличенные файлы пропускаются. Сбой после успешного start можно завершить без второго выключения. Полностью совпадающие размеры без журнала — no-op, включая выключенную ВМ; dry-run не создаёт состояния и не пишет API.
+
+Пока журнал существует, sync, adopt, изменения компонентов, удаление/создание и команды питания не должны вмешиваться в эту ВМ. Resize не переопределяет XML, не регенерирует seed и не выполняет гостевые FS-команды; старт применяет уже существующий persistent XML. Ошибка после выключения не приводит к принудительному старту с частично выполненным планом.
+
 ## Cloud-init
 
 ### Объединение настроек
@@ -302,6 +318,7 @@ guest.qcow2 → guest.qcow2.20261029T143012123456Z.purge
 | `state/cloud-init/<имя>/` | Сгенерированные данные первого запуска |
 | `state/pending-purge/<имя>.json` | Повторение очистки отключённых компонентов |
 | `state/local-delete/<имя>.json` | Повторение полного локального удаления |
+| `state/resize/<имя>.json`, `<имя>.lock` | План продолжения offline resize и блокировка параллельного resize |
 | `current-guest/<имя>` | Ссылка на постоянный XML libvirt, обновляемая инвентаризацией |
 
 `host.domain_xml_directory` переопределяет `/etc/libvirt/qemu` для ссылок. `current-guest` не является отдельной БД или источником требуемой конфигурации.
@@ -462,12 +479,13 @@ git diff --check
 ./vmctl network -h
 ./vmctl adopt -h
 ./vmctl console -h
+./vmctl resize -h
 groff -Kutf8 -Tutf8 -man man/man1/vmctl.1 > /dev/null
 ```
 
 Тесты используют `unittest`, временные каталоги и mocks внешних команд. [tests/fake_netbox.py](tests/fake_netbox.py) — stateful double с объектами, фильтрами, уникальностью терминаций/имён, каскадами и внедрением ошибок. Он проверяет повторение/частичные сбои, но не заменяет реальный NetBox ORM, serializers и Object Permissions.
 
-Критические группы: [сетевая модель](tests/test_netbox_network.py), [настройка прав](tests/test_netbox_permissions.py), [границы provisioning](tests/test_provision.py), [UUID](tests/test_uuid_serial.py), [работающий sync](tests/test_running_sync.py), [автозапуск](tests/test_autostart.py), [cloud-init](tests/test_cloudinit.py), [ключи](tests/test_ssh_keys.py), [удаление](tests/test_delete.py), [импорт](tests/test_adopt.py), [проверки](tests/test_check.py), [консоль](tests/test_console.py).
+Критические группы: [сетевая модель](tests/test_netbox_network.py), [настройка прав](tests/test_netbox_permissions.py), [границы provisioning](tests/test_provision.py), [UUID](tests/test_uuid_serial.py), [работающий sync](tests/test_running_sync.py), [resize](tests/test_resize.py), [автозапуск](tests/test_autostart.py), [cloud-init](tests/test_cloudinit.py), [ключи](tests/test_ssh_keys.py), [удаление](tests/test_delete.py), [импорт](tests/test_adopt.py), [проверки](tests/test_check.py), [консоль](tests/test_console.py).
 
 При изменениях сохраняйте границы prepare/create/sync и независимость local-delete, проверяйте dry-run без побочных эффектов, продолжение частичных операций, две NIC на одном мосту, скрытые/чужие объекты и работу без локального домена. Для интеграционной проверки нужны отдельные тестовые ВМ, NetBox с токеном хоста и libvirt; успешные unit-тесты не подтверждают загрузку образа, применение cloud-init и реальные Constraints.
 

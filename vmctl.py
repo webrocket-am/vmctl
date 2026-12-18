@@ -27,6 +27,7 @@ from creation_report import print_network_topology
 from vmcreate import (NAME_RE, cloud_dependency_hint, cloud_dependency_status, create_vm, host_interface_name, interface_alias, pending_purge_file, purge_pending,
                       redefine_vm, validate_spec, verify_local_vm)
 from vmdelete import delete_local_vm, purge_local_disks
+from vmresize import require_no_resize, resize_vm
 from netbox_network import (delete_link as delete_network_link, ensure_link as ensure_network_link, object_id,
                             migrate_interfaces, preflight as network_preflight, prefix_pools, show_network)
 
@@ -40,6 +41,8 @@ def error_hint(error: Exception, command: str, name: str | None = None) -> str:
     """Give the operator one concrete next check without changing either system."""
     detail = str(error).lower()
     target = name or "ИМЯ"
+    if "unfinished disk resize" in detail:
+        return f"Завершите vmctl resize {target}; план продолжения находится в state/resize/{target}.json."
     if command == "purge":
         return "Проверьте vmctl --dry-run purge; завершите незаконченные delete local и отключите используемые .purge файлы."
     if command == "delete":
@@ -128,6 +131,10 @@ def error_hint(error: Exception, command: str, name: str | None = None) -> str:
     if "missing locally" in detail or ("does not exist" in detail and command == "sync"):
         return (f"Проверьте virsh list --all. Если ВМ существовала раньше, восстановите её XML/диски; "
                 "новую ВМ создавайте из подготовленной записи NetBox.")
+    if command == "resize":
+        return ("Сверьте Size и пути Virtual Disks в NetBox с подключёнными дисками ВМ. "
+                "resize увеличивает отдельные qcow2/raw-файлы без snapshot/backing chain; уменьшение запрещено. "
+                f"После исправления причины повторите vmctl --dry-run resize {target} и vmctl resize {target}.")
     if command == "adopt":
         return f"Проверьте virsh dumpxml --inactive {target} и запись ВМ в NetBox; затем vmctl --dry-run adopt {target}."
     if command == "sync":
@@ -319,6 +326,10 @@ def build_parser() -> argparse.ArgumentParser:
     sync.add_argument("vm", nargs="?", metavar="ИМЯ", help="Одна ВМ; без имени все ВМ устройства хоста в NetBox")
     sync.add_argument("--purge", action="store_true",
                       help="Удалить файлы управляемых дисков, уже исключённых из NetBox (без имени — у всех ВМ)")
+    add("resize", "Увеличить диски существующей ВМ до размеров Virtual Disks в NetBox: штатно выключить ВМ, увеличить qcow2/raw и запустить заново.",
+        "vmctl --dry-run resize guest",
+        details="Уменьшение отклоняется до выключения. Если размеры уже совпадают, перезапуска нет. После частичного сбоя повторите ту же команду; план хранится в state/resize/. Файловые системы внутри гостя расширяются отдельно.").add_argument(
+            "vm", metavar="ИМЯ", help="Имя локальной ВМ, зарегистрированной в NetBox")
     adopt_cmd = add("adopt", "Перенести фактические параметры локальных ВМ в NetBox, включая связь гостевых NIC с TAP и мостами; без имени обработать все. Libvirt не меняется.",
                     "vmctl --dry-run adopt guest")
     adopt_cmd.add_argument("vm", nargs="?", metavar="ИМЯ", help="Одна локальная ВМ; без имени все ВМ хоста")
@@ -401,6 +412,7 @@ def build_parser() -> argparse.ArgumentParser:
             ("prepare", "Создать новую запись ВМ только в NetBox"),
             ("create", "Создать ВМ локально; cloud images только здесь"),
             ("sync", "Применить изменения к существующим локальным ВМ"),
+            ("resize", "Выключить ВМ, увеличить диски из NetBox и запустить"),
             ("adopt", "Передать в NetBox одну или все локальные ВМ"),
             ("delete local", "Удалить локальную ВМ; диски отложить в .purge"),
             ("delete netbox", "Удалить только запись и компоненты NetBox"),
@@ -589,6 +601,7 @@ def component_command(config: dict, args: argparse.Namespace) -> int:
     name, kind, action = args.vm, args.command, args.action
     if not NAME_RE.fullmatch(name):
         raise ValueError("invalid VM name")
+    require_no_resize(Path(__file__).parent, name)
     component_name = args.name
     if not COMPONENT_NAME.fullmatch(component_name):
         raise ValueError("component name must contain only letters, digits, dots, underscores or hyphens")
@@ -769,6 +782,7 @@ def delete_vm(config: dict, args: argparse.Namespace) -> int:
     name = args.vm
     if not NAME_RE.fullmatch(name):
         raise ValueError("invalid VM name")
+    require_no_resize(Path(__file__).parent, name)
     if args.action == "local":
         return delete_local_vm(config, name, Path(__file__).parent, args.dry_run)
     if args.action != "netbox":
@@ -939,6 +953,7 @@ def adopt(config: dict, dry_run: bool, name: str | None = None, interfaces_only:
     failures = 0
     for vm_name in names:
         try:
+            require_no_resize(Path(__file__).parent, vm_name)
             existing = remote.get(vm_name)
             if not existing:
                 duplicate = find_vm(config, vm_name, cluster_id)
@@ -1429,6 +1444,7 @@ def prepare_command(config: dict, args: argparse.Namespace) -> int:
     require_netbox(config)
     with args.spec.open("rb") as file:
         request_vm = resolve_creation_spec(tomllib.load(file), config)
+    require_no_resize(Path(__file__).parent, request_vm["name"])
     device_id, cluster_id = find_device(config)
     existing = find_vm(config, request_vm["name"], cluster_id)
     record = get_vm(config, request_vm["name"], cluster_id, device_id) if existing else None
@@ -1491,6 +1507,7 @@ def create_command(config: dict, args: argparse.Namespace) -> int:
                          config, Path(__file__).parent, args.dry_run)
     if not NAME_RE.fullmatch(target):
         raise ValueError("with NetBox, create requires a VM name, not a TOML path; run prepare FILE first")
+    require_no_resize(Path(__file__).parent, target)
     device_id, cluster_id = find_device(config)
     record = get_vm(config, target, cluster_id, device_id)
     if target in local_names(config):
@@ -1521,6 +1538,7 @@ def create_command(config: dict, args: argparse.Namespace) -> int:
 def sync_command(config: dict, args: argparse.Namespace) -> int:
     """Apply NetBox changes only to a guest which already exists locally."""
     require_netbox(config)
+    require_no_resize(Path(__file__).parent, args.vm)
     device_id, cluster_id = find_device(config)
     record = get_vm(config, args.vm, cluster_id, device_id)
     context = (record.get("local_context_data") or {}).get("vmctl") or {}
@@ -1609,9 +1627,30 @@ def sync_command(config: dict, args: argparse.Namespace) -> int:
     return 0
 
 
+def resize_command(config: dict, args: argparse.Namespace) -> int:
+    require_netbox(config)
+    if not NAME_RE.fullmatch(args.vm):
+        raise ValueError("invalid VM name")
+    device_id, cluster_id = find_device(config)
+    record = get_vm(config, args.vm, cluster_id, device_id)
+    context = (record.get("local_context_data") or {}).get("vmctl") or {}
+    if context.get("delete_requested") or context.get("network_migration"):
+        raise NetBoxError("finish pending deletion/network migration before resize")
+    if context.get("version") not in (2, 3, 4, 5):
+        raise NetBoxError("resize requires registered NetBox Virtual Disks; import the VM with adopt first")
+    if args.vm not in local_names(config):
+        raise ValueError(f"local VM {args.vm!r} is missing; resize does not create a VM")
+    serial = verify_vm_serial(config, record, True)
+    desired_vm_status(record)
+    vm = local_spec_from_netbox(record, config)
+    vm["uuid"] = serial
+    return resize_vm(vm, record, config, Path(__file__).parent, args.dry_run)
+
+
 def provision_command(config: dict, args: argparse.Namespace) -> int:
     try:
-        return {"prepare": prepare_command, "create": create_command, "sync": sync_command}[args.command](config, args)
+        return {"prepare": prepare_command, "create": create_command, "sync": sync_command,
+                "resize": resize_command}[args.command](config, args)
     except (OSError, tomllib.TOMLDecodeError, ValueError, NetBoxError, subprocess.CalledProcessError) as error:
         target = getattr(args, "vm", None) or getattr(args, "target", None) or getattr(args, "spec", None)
         print(f"{args.command} {target} failed: {error}", file=sys.stderr)
@@ -1660,6 +1699,14 @@ def main() -> int:
         print(f"Configuration error: {error}", file=sys.stderr)
         print_error_hint(error, "config")
         return 2
+
+    if args.command in ("start", "reboot", "shutdown", "autostart", "autostart-off"):
+        try:
+            require_no_resize(Path(__file__).parent, args.vm)
+        except ValueError as error:
+            print(f"{args.command} failed: {error}", file=sys.stderr)
+            print_error_hint(error, args.command, args.vm)
+            return 1
 
     if args.command in ("disk", "nic", "delete", "purge"):
         try:
@@ -1739,7 +1786,7 @@ def main() -> int:
         if not args.dry_run:
             refresh_guest_links(config)
         return result
-    if args.command in ("create", "prepare", "sync"):
+    if args.command in ("create", "prepare", "sync", "resize"):
         result = provision_command(config, args)
         if result == 0 and args.command != "prepare" and not args.dry_run:
             refresh_guest_links(config)

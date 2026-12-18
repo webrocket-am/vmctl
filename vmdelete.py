@@ -92,6 +92,9 @@ def delete_local_vm(config: dict, name: str, project_dir: Path, dry_run: bool) -
     """Undefine a stopped guest, then rename disks to dated .purge files."""
     if not NAME_RE.fullmatch(name):
         raise ValueError("invalid VM name")
+    pending_resize = project_dir / "state" / "resize" / f"{name}.json"
+    if pending_resize.exists() or pending_resize.is_symlink():
+        raise ValueError(f"unfinished disk resize; finish vmctl resize {name} before delete local")
     directory = _storage(config)
     journal = local_delete_file(project_dir, name)
     pending = pending_purge_file(project_dir, name)

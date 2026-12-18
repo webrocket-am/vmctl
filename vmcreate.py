@@ -516,6 +516,9 @@ def redefine_vm(vm: dict, config: dict, project_dir: Path, dry_run: bool, purge:
 
 
 def create_vm(vm: dict, config: dict, project_dir: Path, dry_run: bool) -> int:
+    pending_resize = project_dir / "state" / "resize" / f"{vm['name']}.json"
+    if pending_resize.exists() or pending_resize.is_symlink():
+        raise ValueError(f"unfinished disk resize; finish vmctl resize {vm['name']} before create")
     if (project_dir / "state" / "local-delete" / f"{vm['name']}.json").exists():
         raise ValueError(f"unfinished local deletion; retry vmctl delete local {vm['name']} before create")
     disk_dir_value = vm.get("storage_directory")
